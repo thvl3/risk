@@ -156,10 +156,24 @@ vertex Entity3DVOut entityVertex3D(
     float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
     if (st & STATE_ATE) baseSize *= 1.3;
 
-    // Simple sphere — scale and place on ground
-    float3 scaledVert = sphereVert * baseSize;
+    // Rotate around Y to face movement direction
+    float heading = atan2(vel.y, vel.x);
+    float cosH = cos(heading);
+    float sinH = sin(heading);
+    float3 rotatedVert = float3(
+        sphereVert.x * cosH + sphereVert.z * sinH,
+        sphereVert.y,
+        -sphereVert.x * sinH + sphereVert.z * cosH
+    );
+    float3 rotatedNormal = float3(
+        normal.x * cosH + normal.z * sinH,
+        normal.y,
+        -normal.x * sinH + normal.z * cosH
+    );
+
+    // Scale and place on ground
+    float3 scaledVert = rotatedVert * baseSize;
     float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
-    float3 rotatedNormal = normal;
 
     // Color from genome
     float3 color = genomeToColor(genomes, iid * GENOME_FLOATS, e, a);
@@ -263,8 +277,16 @@ vertex float4 entityShadowVertex(
     float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
     if (st & STATE_ATE) baseSize *= 1.3;
 
-    // Simple sphere
-    float3 scaledVert = sphereVert * baseSize;
+    // Rotate around Y to face movement direction
+    float heading = atan2(vel.y, vel.x);
+    float cosH = cos(heading);
+    float sinH = sin(heading);
+    float3 rotatedVert = float3(
+        sphereVert.x * cosH + sphereVert.z * sinH,
+        sphereVert.y,
+        -sphereVert.x * sinH + sphereVert.z * cosH
+    );
+    float3 scaledVert = rotatedVert * baseSize;
     float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
 
     return u.lightVP * float4(worldPos, 1.0);
