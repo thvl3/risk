@@ -143,8 +143,7 @@ vertex Entity3DVOut entityVertex3D(
     device const float*  age            [[buffer(5)]],
     constant RenderUniforms& u          [[buffer(19)]])
 {
-    uint vertIdx = indices[vid];
-    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 sphereVert = float3(vertices[vid]);
     float3 normal = normalize(sphereVert);
 
     float e = energy[iid];
@@ -254,8 +253,7 @@ vertex float4 entityShadowVertex(
     device const uint8_t* states        [[buffer(4)]],
     constant ShadowUniforms& u          [[buffer(19)]])
 {
-    uint vertIdx = indices[vid];
-    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 sphereVert = float3(vertices[vid]);
 
     float e = energy[iid];
     float2 vel = velocities[iid];
@@ -283,8 +281,7 @@ vertex Food3DVOut food3DVertex(
     device const uint8_t* foodActive    [[buffer(13)]],
     constant RenderUniforms& u          [[buffer(19)]])
 {
-    uint vertIdx = indices[vid];
-    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 sphereVert = float3(vertices[vid]);
     float3 normal = normalize(sphereVert);
 
     float2 fPos = foodPos[iid];
@@ -364,8 +361,7 @@ vertex float4 foodShadowVertex(
     device const uint8_t* foodActive    [[buffer(13)]],
     constant ShadowUniforms& u          [[buffer(19)]])
 {
-    uint vertIdx = indices[vid];
-    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 sphereVert = float3(vertices[vid]);
 
     float2 fPos = foodPos[iid];
     bool active = foodActive[iid] != 0;
@@ -493,9 +489,8 @@ vertex CliffVOut cliffVertex(
     device const uint16_t* indices [[buffer(26)]],
     constant RenderUniforms& u [[buffer(19)]])
 {
-    uint idx = indices[vid];
-    float3 pos = float3(verts[idx].position);
-    float3 normal = float3(verts[idx].normal);
+    float3 pos = float3(verts[vid].position);
+    float3 normal = float3(verts[vid].normal);
 
     CliffVOut out;
     out.position = u.viewProj * float4(pos, 1.0);
@@ -547,8 +542,7 @@ vertex float4 cliffShadowVertex(
     device const uint16_t* indices [[buffer(26)]],
     constant ShadowUniforms& u [[buffer(19)]])
 {
-    uint idx = indices[vid];
-    float3 pos = float3(verts[idx].position);
+    float3 pos = float3(verts[vid].position);
     return u.lightVP * float4(pos, 1.0);
 }
 
@@ -568,9 +562,8 @@ vertex TreeVOut treeVertex(
     device const float* treeVariation [[buffer(1)]],
     constant RenderUniforms& u [[buffer(19)]])
 {
-    uint idx = indices[vid];
-    float3 pos = float3(verts[idx].position);
-    float3 normal = float3(verts[idx].normal);
+    float3 pos = float3(verts[vid].position);
+    float3 normal = float3(verts[vid].normal);
     float localY = pos.y;  // before transformation
 
     // Per-tree variation
@@ -636,8 +629,7 @@ vertex float4 treeShadowVertex(
     device const float* treeVariation [[buffer(1)]],
     constant ShadowUniforms& u [[buffer(19)]])
 {
-    uint idx = indices[vid];
-    float3 pos = float3(verts[idx].position);
+    float3 pos = float3(verts[vid].position);
     float variation = treeVariation[iid];
     float scale = 0.8 + variation * 0.4;
     pos *= scale;
