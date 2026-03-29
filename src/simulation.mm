@@ -346,7 +346,19 @@ void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
 // ═══ NEURAL NET DISPATCH ════════════════════════════════════════════════════
 
 void Simulation::dispatchNeuralNet(MTL::ComputeCommandEncoder* enc) {
-    // TODO: implement neural net dispatch (Phase 1, Worktree 2)
+    if (!_neuralNetPipeline) return;
+
+    enc->setComputePipelineState(_neuralNetPipeline);
+    enc->setBuffer(_buffers[BUF_NEAREST_FOOD], 0, BUF_NEAREST_FOOD);
+    enc->setBuffer(_buffers[BUF_NEAREST_MATE], 0, BUF_NEAREST_MATE);
+    enc->setBuffer(_buffers[BUF_ENERGY],       0, BUF_ENERGY);
+    enc->setBuffer(_buffers[BUF_AGE],          0, BUF_AGE);
+    enc->setBuffer(_buffers[BUF_GENOME],       0, BUF_GENOME);
+    enc->setBuffer(_buffers[BUF_STATE],        0, BUF_STATE);
+    enc->setBuffer(_buffers[BUF_VELOCITY],     0, BUF_VELOCITY);
+    enc->setBuffer(_buffers[BUF_SIM_PARAMS],   0, BUF_SIM_PARAMS);
+    enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                              MTL::Size(THREADS_PER_GROUP, 1, 1));
 }
 
 // ═══ PHYSICS DISPATCH ═══════════════════════════════════════════════════════
