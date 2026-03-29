@@ -1270,7 +1270,8 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         shadowU.lightVP = uniforms.lightVP;
         shadowU.worldSize = uniforms.worldSize;
 
-        // Cliff shadows
+        // Cliff + tree shadows (no culling)
+        shadowEnc->setCullMode(MTL::CullModeNone);
         if (_cliffShadowPipeline && _cliffVB) {
             shadowEnc->setRenderPipelineState(_cliffShadowPipeline);
             shadowEnc->setVertexBuffer(_cliffVB, 0, 25);
@@ -1292,6 +1293,9 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
                 _treeIndexCount, MTL::IndexTypeUInt16, _treeMeshIB, 0,
                 _treeCount);
         }
+
+        // Restore culling for instanced geometry
+        shadowEnc->setCullMode(MTL::CullModeBack);
 
         // Draw entities into shadow map
         if (_entityShadowPipeline) {
@@ -1350,7 +1354,8 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
             sceneEnc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)6);
         }
 
-        // Cliffs
+        // Cliffs (disable culling — visible from inside)
+        sceneEnc->setCullMode(MTL::CullModeNone);
         if (_cliffPipeline && _cliffVB) {
             sceneEnc->setRenderPipelineState(_cliffPipeline);
             sceneEnc->setVertexBuffer(_cliffVB, 0, 25);
@@ -1362,7 +1367,7 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
                 _cliffIndexCount, MTL::IndexTypeUInt16, _cliffIB, 0);
         }
 
-        // Trees
+        // Trees (no culling — low-poly looks fine without it)
         if (_treePipeline && _treeMeshVB && _treeCount > 0) {
             sceneEnc->setRenderPipelineState(_treePipeline);
             sceneEnc->setVertexBuffer(_treeMeshVB, 0, 25);
@@ -1376,6 +1381,9 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
                 _treeIndexCount, MTL::IndexTypeUInt16, _treeMeshIB, 0,
                 _treeCount);
         }
+
+        // Restore culling for instanced geometry
+        sceneEnc->setCullMode(MTL::CullModeBack);
 
         // Food
         if (_food3DPipeline) {

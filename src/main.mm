@@ -124,6 +124,7 @@ int main(int, char**) {
     float camAzimuth = M_PI / 4.0f;    // 45 degrees for isometric
     float camElevation = M_PI / 6.0f;  // 30 degrees tilt
     bool dragging = false;
+    bool rotating = false;
     int lastMouseX = 0, lastMouseY = 0;
     bool paused = false;
     bool running = true;
@@ -149,27 +150,48 @@ int main(int, char**) {
                     break;
 
                 case SDL_MOUSEBUTTONDOWN:
-                    if (event.button.button == SDL_BUTTON_LEFT && !io.WantCaptureMouse) {
-                        dragging = true;
-                        lastMouseX = event.button.x;
-                        lastMouseY = event.button.y;
+                    if (!io.WantCaptureMouse) {
+                        if (event.button.button == SDL_BUTTON_LEFT) {
+                            dragging = true;
+                            lastMouseX = event.button.x;
+                            lastMouseY = event.button.y;
+                        }
+                        if (event.button.button == SDL_BUTTON_RIGHT) {
+                            rotating = true;
+                            lastMouseX = event.button.x;
+                            lastMouseY = event.button.y;
+                        }
                     }
                     break;
 
                 case SDL_MOUSEBUTTONUP:
                     if (event.button.button == SDL_BUTTON_LEFT)
                         dragging = false;
+                    if (event.button.button == SDL_BUTTON_RIGHT)
+                        rotating = false;
                     break;
 
                 case SDL_MOUSEMOTION:
-                    if (dragging && !io.WantCaptureMouse) {
+                    if (!io.WantCaptureMouse) {
                         float dx = (float)(event.motion.x - lastMouseX);
                         float dy = (float)(event.motion.y - lastMouseY);
-                        float worldPerPixel = camDistance / (float)drawW;
-                        camTargetX -= (dx * cosf(camAzimuth) + dy * sinf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
-                        camTargetZ += (dx * sinf(camAzimuth) - dy * cosf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
-                        lastMouseX = event.motion.x;
-                        lastMouseY = event.motion.y;
+
+                        if (dragging) {
+                            // Left-click drag: pan camera target
+                            float worldPerPixel = camDistance / (float)drawW;
+                            camTargetX -= (dx * cosf(camAzimuth) + dy * sinf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
+                            camTargetZ += (dx * sinf(camAzimuth) - dy * cosf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
+                        }
+                        if (rotating) {
+                            // Right-click drag: orbit camera
+                            camAzimuth -= dx * 0.005f;
+                            camElevation += dy * 0.005f;
+                            camElevation = fmaxf(0.05f, fminf(camElevation, (float)M_PI * 0.45f));
+                        }
+                        if (dragging || rotating) {
+                            lastMouseX = event.motion.x;
+                            lastMouseY = event.motion.y;
+                        }
                     }
                     break;
 
