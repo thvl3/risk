@@ -364,7 +364,34 @@ void Simulation::dispatchCompaction(MTL::ComputeCommandEncoder* enc) {
 // ═══ EVOLUTION DISPATCH ═════════════════════════════════════════════════════
 
 void Simulation::dispatchEvolution(MTL::ComputeCommandEncoder* enc) {
-    // TODO: implement evolution dispatch (Phase 1, Worktree 5)
+    if (!_crossoverPipeline || !_mutationPipeline) return;
+
+    // Zero birth count
+    *(uint32_t*)_buffers[BUF_BIRTH_COUNT]->contents() = 0;
+
+    // Crossover
+    enc->setComputePipelineState(_crossoverPipeline);
+    enc->setBuffer(_buffers[BUF_POSITION],         0, BUF_POSITION);
+    enc->setBuffer(_buffers[BUF_VELOCITY],         0, BUF_VELOCITY);
+    enc->setBuffer(_buffers[BUF_ENERGY],           0, BUF_ENERGY);
+    enc->setBuffer(_buffers[BUF_GENOME],           0, BUF_GENOME);
+    enc->setBuffer(_buffers[BUF_STATE],            0, BUF_STATE);
+    enc->setBuffer(_buffers[BUF_AGE],              0, BUF_AGE);
+    enc->setBuffer(_buffers[BUF_NEAREST_MATE_IDX], 0, BUF_NEAREST_MATE_IDX);
+    enc->setBuffer(_buffers[BUF_RNG_STATE],        0, BUF_RNG_STATE);
+    enc->setBuffer(_buffers[BUF_BIRTH_COUNT],      0, BUF_BIRTH_COUNT);
+    enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
+    enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+
+    // Mutation
+    enc->setComputePipelineState(_mutationPipeline);
+    enc->setBuffer(_buffers[BUF_GENOME],      0, BUF_GENOME);
+    enc->setBuffer(_buffers[BUF_RNG_STATE],   0, BUF_RNG_STATE);
+    enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
+    enc->setBuffer(_buffers[BUF_BIRTH_COUNT], 0, BUF_BIRTH_COUNT);
+    enc->dispatchThreadgroups(threadgroups(MAX_ENTITIES, THREADS_PER_GROUP),
+                              MTL::Size(THREADS_PER_GROUP, 1, 1));
 }
 
 // ─── Main simulation step ───────────────────────────────────────────────────
