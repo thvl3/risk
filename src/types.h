@@ -79,10 +79,13 @@ enum BufferIndex : uint32_t {
 
     BUF_ICOSPHERE_VB      = 25,  // packed_float3[42] vertex positions
     BUF_ICOSPHERE_IB      = 26,  // uint16_t[240] triangle indices
-    BUF_FOOD_HASH_KEYS    = 27,  // for future food spatial hash
-    BUF_FOOD_HASH_VALUES  = 28,
-    BUF_FOOD_CELL_START   = 29,
-    BUF_FOOD_CELL_END     = 30,
+
+    // Food spatial hash
+    BUF_FOOD_HASH_KEYS    = 27,  // uint32_t[MAX_FOOD]
+    BUF_FOOD_HASH_VALUES  = 28,  // uint32_t[MAX_FOOD]
+    BUF_FOOD_CELL_START   = 29,  // uint32_t[GRID_CELLS * GRID_CELLS]
+    BUF_FOOD_CELL_END     = 30,  // uint32_t[GRID_CELLS * GRID_CELLS]
+
     BUF_COUNT             = 31
 };
 
@@ -107,6 +110,7 @@ struct SimParams {
     float    foodSpawnRate;
     uint32_t frameNumber;
     float    time;
+    float    mutationSigma;   // Dynamic mutation sigma (0.1-0.5)
 };
 
 // ─── Render Uniforms ──────────────────────────────────────────────────────────

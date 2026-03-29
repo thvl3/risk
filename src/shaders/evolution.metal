@@ -81,7 +81,7 @@ kernel void mutateGenome(
 
     for (uint32_t i = 0; i < NN_WEIGHTS; i++) {
         if (rand_uniform(rng) < params.mutationRate) {
-            genomes[base + i] += rand_gaussian(rng) * 0.3f;
+            genomes[base + i] += rand_gaussian(rng) * params.mutationSigma;
         }
     }
     rngState[offspringIdx] = rng;

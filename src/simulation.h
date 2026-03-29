@@ -30,6 +30,12 @@ private:
     MTL::ComputePipelineState* _findNeighborsPipeline;
     MTL::ComputePipelineState* _bitonicSortPipeline;
 
+    // ═══ FOOD SPATIAL HASH PIPELINES ═══
+    MTL::ComputePipelineState* _buildFoodHashPipeline;
+    MTL::ComputePipelineState* _clearFoodCellsPipeline;
+    MTL::ComputePipelineState* _findFoodCellRangesPipeline;
+    MTL::ComputePipelineState* _bitonicSortFoodPipeline;
+
     // ═══ NEURAL NET PIPELINES ═══
     MTL::ComputePipelineState* _neuralNetPipeline;
 
@@ -79,6 +85,7 @@ private:
     void ensureTextures(int w, int h);
 
     // Pipeline stage dispatches
+    void dispatchFoodSpatialHash(MTL::ComputeCommandEncoder* enc);
     void dispatchSpatialHash(MTL::ComputeCommandEncoder* enc);
     void dispatchNeuralNet(MTL::ComputeCommandEncoder* enc);
     void dispatchPhysics(MTL::ComputeCommandEncoder* enc);

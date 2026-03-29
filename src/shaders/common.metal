@@ -41,6 +41,7 @@ struct SimParams {
     float    foodSpawnRate;
     uint32_t frameNumber;
     float    time;
+    float    mutationSigma;
 };
 
 // ─── RenderUniforms (must match types.h) ─────────────────────────────────────
