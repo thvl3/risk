@@ -204,19 +204,19 @@ fragment float4 entityFragment3D(Entity3DVOut in [[stage_in]],
 
     float3 diffuse = in.color * (keyDiff * shadow * keyColor * 0.65 + fillDiff * fillColor * 0.18 + ambient);
 
-    // GGX specular — glossy slime (low roughness)
+    // GGX specular — soft glossy look
     float3 H = normalize(V + keyDir);
     float NdotH = max(dot(N, H), 0.0);
     float NdotL = max(dot(N, keyDir), 0.0);
-    float roughness = 0.15;
+    float roughness = 0.35;
     float a2 = roughness * roughness;
     a2 *= a2;
     float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
     float D = a2 / (M_PI_F * denom * denom);
     float spec = D * NdotL * shadow;
 
-    // Strong Fresnel for translucent jelly feel
-    float fresnel = pow(1.0 - NdotV, 4.0) * 0.5 + 0.05;
+    // Subtle Fresnel rim
+    float fresnel = pow(1.0 - NdotV, 5.0) * 0.3 + 0.04;
 
     // Environment reflection (sky colors)
     float3 R = reflect(-V, N);

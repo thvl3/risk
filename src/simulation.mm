@@ -1264,7 +1264,7 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         MTL::RenderCommandEncoder* shadowEnc = cmdBuf->renderCommandEncoder(shadowRPD);
         shadowRPD->release();
         shadowEnc->setDepthStencilState(_depthState);
-        shadowEnc->setCullMode(MTL::CullModeBack);
+        shadowEnc->setCullMode(MTL::CullModeNone);
 
         ShadowUniforms shadowU = {};
         shadowU.lightVP = uniforms.lightVP;
@@ -1294,8 +1294,7 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
                 _treeCount);
         }
 
-        // Restore culling for instanced geometry
-        shadowEnc->setCullMode(MTL::CullModeBack);
+        // No culling for all geometry (icosphere winding is mixed)
 
         // Draw entities into shadow map
         if (_entityShadowPipeline) {
@@ -1343,7 +1342,7 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         MTL::RenderCommandEncoder* sceneEnc = cmdBuf->renderCommandEncoder(sceneRPD);
         sceneRPD->release();
         sceneEnc->setDepthStencilState(_depthState);
-        sceneEnc->setCullMode(MTL::CullModeBack);
+        sceneEnc->setCullMode(MTL::CullModeNone);
 
         // Ground
         if (_ground3DPipeline) {
@@ -1383,7 +1382,7 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         }
 
         // Restore culling for instanced geometry
-        sceneEnc->setCullMode(MTL::CullModeBack);
+        sceneEnc->setCullMode(MTL::CullModeNone);
 
         // Food
         if (_food3DPipeline) {
