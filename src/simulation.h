@@ -1,0 +1,68 @@
+#pragma once
+#include <Metal/Metal.hpp>
+#include "types.h"
+
+class Simulation {
+public:
+    Simulation(MTL::Device* device);
+    ~Simulation();
+
+    void step(MTL::CommandBuffer* cmdBuf, float dt);
+    void render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
+                MTL::Texture* depthTex, const RenderUniforms& uniforms);
+
+    uint32_t entityCount() const { return _params.entityCount; }
+    uint32_t foodCount()   const { return _params.foodCount; }
+    SimParams& params()           { return _params; }
+
+    void reset();
+
+private:
+    MTL::Device* _device;
+
+    // ECS Buffers
+    MTL::Buffer* _buffers[BUF_COUNT];
+
+    // ═══ SPATIAL HASH PIPELINES ═══
+    MTL::ComputePipelineState* _buildHashPipeline;
+    MTL::ComputePipelineState* _clearCellsPipeline;
+    MTL::ComputePipelineState* _findCellRangesPipeline;
+    MTL::ComputePipelineState* _findNeighborsPipeline;
+
+    // ═══ NEURAL NET PIPELINES ═══
+    MTL::ComputePipelineState* _neuralNetPipeline;
+
+    // ═══ PHYSICS PIPELINES ═══
+    MTL::ComputePipelineState* _physicsPipeline;
+    MTL::ComputePipelineState* _spawnFoodPipeline;
+
+    // ═══ STREAM COMPACTION PIPELINES ═══
+    MTL::ComputePipelineState* _compactPredicatePipeline;
+    MTL::ComputePipelineState* _compactUpSweepPipeline;
+    MTL::ComputePipelineState* _compactDownSweepPipeline;
+    MTL::ComputePipelineState* _compactScatterPipeline;
+    MTL::ComputePipelineState* _compactCopyBackPipeline;
+
+    // ═══ EVOLUTION PIPELINES ═══
+    MTL::ComputePipelineState* _crossoverPipeline;
+    MTL::ComputePipelineState* _mutationPipeline;
+
+    // ═══ RENDERING PIPELINES ═══
+    MTL::ComputePipelineState* _buildArgsPipeline;
+    MTL::RenderPipelineState*  _entityRenderPipeline;
+    MTL::RenderPipelineState*  _foodRenderPipeline;
+    MTL::RenderPipelineState*  _backgroundPipeline;
+
+    SimParams _params;
+
+    void allocateBuffers();
+    void createPipelines(MTL::Library* library);
+    void seedInitialState();
+
+    // Pipeline stage dispatches
+    void dispatchSpatialHash(MTL::ComputeCommandEncoder* enc);
+    void dispatchNeuralNet(MTL::ComputeCommandEncoder* enc);
+    void dispatchPhysics(MTL::ComputeCommandEncoder* enc);
+    void dispatchCompaction(MTL::ComputeCommandEncoder* enc);
+    void dispatchEvolution(MTL::ComputeCommandEncoder* enc);
+};
