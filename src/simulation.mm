@@ -580,8 +580,10 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
     if (_entityRenderPipeline) {
         enc->setRenderPipelineState(_entityRenderPipeline);
         enc->setVertexBuffer(_buffers[BUF_POSITION], 0, 0);
+        enc->setVertexBuffer(_buffers[BUF_VELOCITY], 0, 1);
         enc->setVertexBuffer(_buffers[BUF_ENERGY],   0, 2);
         enc->setVertexBuffer(_buffers[BUF_GENOME],   0, 3);
+        enc->setVertexBuffer(_buffers[BUF_STATE],    0, 4);
         enc->setVertexBuffer(_buffers[BUF_AGE],      0, 5);
         enc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
         enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3,
