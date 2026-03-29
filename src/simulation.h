@@ -7,7 +7,7 @@ public:
     Simulation(MTL::Device* device);
     ~Simulation();
 
-    void step(MTL::CommandBuffer* cmdBuf, float dt);
+    void step(MTL::CommandQueue* cmdQueue, float dt);
     void render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
                 MTL::Texture* depthTex, const RenderUniforms& uniforms);
 
@@ -39,10 +39,10 @@ private:
 
     // ═══ STREAM COMPACTION PIPELINES ═══
     MTL::ComputePipelineState* _compactPredicatePipeline;
-    MTL::ComputePipelineState* _compactUpSweepPipeline;
-    MTL::ComputePipelineState* _compactDownSweepPipeline;
-    MTL::ComputePipelineState* _compactScatterPipeline;
-    MTL::ComputePipelineState* _compactCopyBackPipeline;
+    MTL::ComputePipelineState* _compactScatterSmallPipeline;
+    MTL::ComputePipelineState* _compactCopyBackSmallPipeline;
+    MTL::ComputePipelineState* _compactScatterGenomePipeline;
+    MTL::ComputePipelineState* _compactCopyBackGenomePipeline;
 
     // ═══ EVOLUTION PIPELINES ═══
     MTL::ComputePipelineState* _crossoverPipeline;
@@ -64,6 +64,6 @@ private:
     void dispatchSpatialHash(MTL::ComputeCommandEncoder* enc);
     void dispatchNeuralNet(MTL::ComputeCommandEncoder* enc);
     void dispatchPhysics(MTL::ComputeCommandEncoder* enc);
-    void dispatchCompaction(MTL::ComputeCommandEncoder* enc);
+    void dispatchCompaction(MTL::CommandQueue* cmdQueue);
     void dispatchEvolution(MTL::ComputeCommandEncoder* enc);
 };

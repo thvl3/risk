@@ -226,7 +226,7 @@ int main(int, char**) {
 
             // Simulation step
             if (!paused) {
-                sim.step(cmdBuf, dt);
+                sim.step(cmdQueue, dt);
             }
 
             // Build view-projection matrix (2D orthographic)
