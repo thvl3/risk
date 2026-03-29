@@ -64,6 +64,7 @@ struct Entity3DVOut {
     float3 normal;
     float3 color;
     float  energy;
+    float  heading;
 };
 
 struct Food3DVOut {
@@ -190,6 +191,7 @@ vertex Entity3DVOut entityVertex3D(
     out.normal = normalize(rotatedNormal);
     out.color = color;
     out.energy = e;
+    out.heading = heading;
     return out;
 }
 
@@ -243,9 +245,17 @@ fragment float4 entityFragment3D(Entity3DVOut in [[stage_in]],
                  + envColor * fresnel * 0.3
                  + in.color * sss;
 
-    // Dot eyes: two dark spots on the "front" face
-    float3 eyeL = normalize(float3(-0.25, 0.35, 0.85));
-    float3 eyeR = normalize(float3( 0.25, 0.35, 0.85));
+    // Dot eyes: two dark spots on the "front" face, rotated by heading
+    // Eye positions in model space (facing +Z)
+    float3 eyeLmodel = normalize(float3(-0.25, 0.35, 0.85));
+    float3 eyeRmodel = normalize(float3( 0.25, 0.35, 0.85));
+    // Rotate eye directions by heading (same Y rotation as vertex shader)
+    // Sim heading maps: vel.x → world X, vel.y → world Z
+    // So heading rotates around world Y
+    float cH = cos(in.heading);
+    float sH = sin(in.heading);
+    float3 eyeL = float3(eyeLmodel.x * cH + eyeLmodel.z * sH, eyeLmodel.y, -eyeLmodel.x * sH + eyeLmodel.z * cH);
+    float3 eyeR = float3(eyeRmodel.x * cH + eyeRmodel.z * sH, eyeRmodel.y, -eyeRmodel.x * sH + eyeRmodel.z * cH);
     float dotL = dot(N, eyeL);
     float dotR = dot(N, eyeR);
     float eyeMask = smoothstep(0.96, 0.98, dotL) + smoothstep(0.96, 0.98, dotR);
