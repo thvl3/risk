@@ -1053,16 +1053,17 @@ void Simulation::generateCliffMesh() {
                 uint16_t tl = base + 1;
                 uint16_t br = base + 2;
                 uint16_t tr = base + 3;
-                indices.insert(indices.end(), {bl, br, tl, tl, br, tr});
+                // CCW winding facing inward (camera looks from inside)
+                indices.insert(indices.end(), {bl, tl, br, br, tl, tr});
             }
         }
     };
 
-    // Four sides
-    addWall(simd_make_float3(-hw, 0, -hw), simd_make_float3( hw, 0, -hw), simd_make_float3(0, 0, -1)); // front
-    addWall(simd_make_float3( hw, 0, -hw), simd_make_float3( hw, 0,  hw), simd_make_float3(1, 0, 0));  // right
-    addWall(simd_make_float3( hw, 0,  hw), simd_make_float3(-hw, 0,  hw), simd_make_float3(0, 0, 1));  // back
-    addWall(simd_make_float3(-hw, 0,  hw), simd_make_float3(-hw, 0, -hw), simd_make_float3(-1, 0, 0)); // left
+    // Four sides — normals face INWARD (camera looks from inside)
+    addWall(simd_make_float3(-hw, 0, -hw), simd_make_float3( hw, 0, -hw), simd_make_float3(0, 0,  1)); // front wall, faces +Z
+    addWall(simd_make_float3( hw, 0, -hw), simd_make_float3( hw, 0,  hw), simd_make_float3(-1, 0, 0)); // right wall, faces -X
+    addWall(simd_make_float3( hw, 0,  hw), simd_make_float3(-hw, 0,  hw), simd_make_float3(0, 0, -1)); // back wall, faces -Z
+    addWall(simd_make_float3(-hw, 0,  hw), simd_make_float3(-hw, 0, -hw), simd_make_float3(1, 0,  0)); // left wall, faces +X
 
     _cliffIndexCount = (uint32_t)indices.size();
     _cliffVB = _device->newBuffer(verts.data(), verts.size() * sizeof(CliffVert), MTL::ResourceStorageModeShared);
@@ -1095,8 +1096,9 @@ void Simulation::generateTrees() {
         verts.push_back({{cosf(a0)*trunkR, trunkH, sinf(a0)*trunkR}, {nx, 0, nz}});
         verts.push_back({{cosf(a1)*trunkR, 0, sinf(a1)*trunkR}, {nx, 0, nz}});
         verts.push_back({{cosf(a1)*trunkR, trunkH, sinf(a1)*trunkR}, {nx, 0, nz}});
-        indices.insert(indices.end(), {base, (uint16_t)(base+2), (uint16_t)(base+1),
-                                       (uint16_t)(base+1), (uint16_t)(base+2), (uint16_t)(base+3)});
+        // CCW winding for front face (outward-facing)
+        indices.insert(indices.end(), {base, (uint16_t)(base+1), (uint16_t)(base+2),
+                                       (uint16_t)(base+2), (uint16_t)(base+1), (uint16_t)(base+3)});
     }
 
     // Foliage: use icosphere vertices, deformed (flattened, widened, offset up)
