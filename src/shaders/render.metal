@@ -442,11 +442,168 @@ vertex FullscreenVOut fullscreenVertex(uint vid [[vertex_id]])
     return out;
 }
 
-fragment float4 copyFragment(FullscreenVOut in [[stage_in]],
+// ─── SSAO ──────────────────────────────────────────────────────────────────
+
+float linearizeDepth(float d, float nearZ, float farZ) {
+    return nearZ * farZ / (farZ - d * (farZ - nearZ));
+}
+
+float3 viewPosFromUV(float2 uv, float rawDepth, float nearZ, float farZ, float projSX, float projSY) {
+    float linZ = -linearizeDepth(rawDepth, nearZ, farZ);
+    float2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    return float3(ndc.x / projSX * linZ, ndc.y / projSY * linZ, linZ);
+}
+
+fragment float ssaoFragment(FullscreenVOut in [[stage_in]],
+                            depth2d<float> depthTex [[texture(0)]],
+                            constant SSAOParams& params [[buffer(0)]],
+                            constant float3* samples [[buffer(1)]])
+{
+    constexpr sampler samp(filter::nearest, address::clamp_to_edge);
+
+    float depth = depthTex.sample(samp, in.uv);
+    if (depth >= 1.0) return 1.0;
+
+    float3 fragPos = viewPosFromUV(in.uv, depth, params.nearZ, params.farZ, params.projScaleX, params.projScaleY);
+
+    // Reconstruct normal from depth cross-derivatives
+    float3 posR = viewPosFromUV(in.uv + float2(params.texelSize.x, 0), depthTex.sample(samp, in.uv + float2(params.texelSize.x, 0)), params.nearZ, params.farZ, params.projScaleX, params.projScaleY);
+    float3 posL = viewPosFromUV(in.uv - float2(params.texelSize.x, 0), depthTex.sample(samp, in.uv - float2(params.texelSize.x, 0)), params.nearZ, params.farZ, params.projScaleX, params.projScaleY);
+    float3 posT = viewPosFromUV(in.uv + float2(0, params.texelSize.y), depthTex.sample(samp, in.uv + float2(0, params.texelSize.y)), params.nearZ, params.farZ, params.projScaleX, params.projScaleY);
+    float3 posB = viewPosFromUV(in.uv - float2(0, params.texelSize.y), depthTex.sample(samp, in.uv - float2(0, params.texelSize.y)), params.nearZ, params.farZ, params.projScaleX, params.projScaleY);
+
+    float3 normal = normalize(cross(posR - posL, posT - posB));
+
+    // Random rotation from screen position
+    float2 noiseVec = fract(sin(in.uv.xyxy * float4(1233.7, 2847.3, 937.1, 1531.9)) * float4(43758.5, 24634.6, 31578.2, 52437.8)).xy * 2.0 - 1.0;
+
+    // Build TBN
+    float3 tangent = normalize(noiseVec.x * cross(normal, float3(0, 0, 1)) + noiseVec.y * cross(normal, float3(1, 0, 0)));
+    float3 bitangent = cross(normal, tangent);
+    float3x3 TBN = float3x3(tangent, bitangent, normal);
+
+    float occlusion = 0.0;
+    int ks = min(params.kernelSize, 16);
+    for (int i = 0; i < ks; i++) {
+        float3 samplePos = fragPos + (TBN * samples[i]) * params.radius;
+
+        float2 sampleUV = float2(samplePos.x * params.projScaleX / samplePos.z,
+                                  samplePos.y * params.projScaleY / samplePos.z);
+        sampleUV = sampleUV * 0.5 + 0.5;
+        sampleUV.y = 1.0 - sampleUV.y;
+
+        float sampleDepth = depthTex.sample(samp, sampleUV);
+        float sampleLinZ = -linearizeDepth(sampleDepth, params.nearZ, params.farZ);
+
+        float rangeCheck = smoothstep(0.0, 1.0, params.radius / (abs(fragPos.z - sampleLinZ) + 0.001));
+        occlusion += (sampleLinZ >= samplePos.z + params.bias ? 1.0 : 0.0) * rangeCheck;
+    }
+
+    float ao = 1.0 - (occlusion / float(ks)) * params.intensity;
+    return clamp(ao, 0.0, 1.0);
+}
+
+// ─── SSAO Blur (bilateral, depth-edge aware) ──────────────────────────────
+
+struct SSAOBlurParams {
+    float2 texelSize;
+};
+
+fragment float ssaoBlurFragment(FullscreenVOut in [[stage_in]],
+                                texture2d<float> ssaoTex [[texture(0)]],
+                                depth2d<float> depthTex [[texture(1)]],
+                                constant SSAOBlurParams& params [[buffer(0)]])
+{
+    constexpr sampler samp(filter::nearest, address::clamp_to_edge);
+
+    float centerDepth = depthTex.sample(samp, in.uv);
+    float result = 0.0;
+    float total = 0.0;
+
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            float2 offset = float2(x, y) * params.texelSize;
+            float d = depthTex.sample(samp, in.uv + offset);
+            float ao = ssaoTex.sample(samp, in.uv + offset).r;
+            float w = exp(-float(x*x + y*y) / 8.0) * (abs(d - centerDepth) < 0.002 ? 1.0 : 0.1);
+            result += ao * w;
+            total += w;
+        }
+    }
+    return result / total;
+}
+
+// ─── Bloom Extract ─────────────────────────────────────────────────────────
+
+fragment float4 bloomExtract(FullscreenVOut in [[stage_in]],
                              texture2d<float> hdrTex [[texture(0)]])
 {
     constexpr sampler samp(filter::linear, address::clamp_to_edge);
     float3 color = hdrTex.sample(samp, in.uv).rgb;
+    float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float contribution = smoothstep(0.8, 1.5, brightness);
+    return float4(color * contribution, 1.0);
+}
+
+// ─── Bloom Blur (separable Gaussian) ───────────────────────────────────────
+
+struct BlurParams {
+    float2 direction;
+};
+
+fragment float4 bloomBlur(FullscreenVOut in [[stage_in]],
+                          texture2d<float> tex [[texture(0)]],
+                          constant BlurParams& params [[buffer(0)]])
+{
+    constexpr sampler samp(filter::linear, address::clamp_to_edge);
+
+    const float weights[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
+
+    float3 result = tex.sample(samp, in.uv).rgb * weights[0];
+    for (int i = 1; i < 5; i++) {
+        float2 offset = params.direction * float(i);
+        result += tex.sample(samp, in.uv + offset).rgb * weights[i];
+        result += tex.sample(samp, in.uv - offset).rgb * weights[i];
+    }
+    return float4(result, 1.0);
+}
+
+// ─── Composite (final pass) ────────────────────────────────────────────────
+
+fragment float4 compositeFragment(FullscreenVOut in [[stage_in]],
+                                  texture2d<float> hdrTex   [[texture(0)]],
+                                  texture2d<float> bloomTex  [[texture(1)]],
+                                  texture2d<float> ssaoTex   [[texture(2)]],
+                                  constant CompositeParams& params [[buffer(0)]])
+{
+    constexpr sampler samp(filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+
+    // Chromatic aberration
+    float2 caDir = (uv - 0.5) * params.chromaticAberration;
+    float3 color;
+    color.r = hdrTex.sample(samp, uv + caDir).r;
+    color.g = hdrTex.sample(samp, uv).g;
+    color.b = hdrTex.sample(samp, uv - caDir).b;
+
+    // SSAO
+    if (params.ssaoEnabled > 0.5) {
+        float ao = ssaoTex.sample(samp, uv).r;
+        color *= ao;
+    }
+
+    // Add bloom
+    float3 bloom = bloomTex.sample(samp, uv).rgb;
+    color += bloom * params.bloomStrength;
+
+    // Gamma
     color = pow(clamp(color, 0.0, 1.0), float3(1.0 / 2.2));
+
+    // Vignette
+    float2 q = uv - 0.5;
+    float vignette = 1.0 - dot(q, q) * params.vignetteStrength;
+    color *= clamp(vignette, 0.0, 1.0);
+
     return float4(color, 1.0);
 }

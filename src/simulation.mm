@@ -84,8 +84,14 @@ static size_t bufferSize(BufferIndex idx) {
 Simulation::Simulation(MTL::Device* device) : _device(device),
     _entity3DPipeline(nullptr), _entityShadowPipeline(nullptr),
     _food3DPipeline(nullptr), _foodShadowPipeline(nullptr),
-    _ground3DPipeline(nullptr), _copyPipeline(nullptr), _depthState(nullptr),
+    _ground3DPipeline(nullptr), _depthState(nullptr),
+    _ssaoPipeline(nullptr), _ssaoBlurPipeline(nullptr),
+    _bloomExtractPipeline(nullptr), _bloomBlurPipeline(nullptr),
+    _compositePipeline(nullptr),
     _shadowMapTex(nullptr), _hdrTexture(nullptr), _sceneDepthTex(nullptr),
+    _ssaoTexture(nullptr), _ssaoBlurTexture(nullptr),
+    _bloomTexA(nullptr), _bloomTexB(nullptr),
+    _ssaoKernelBuf(nullptr),
     _icosphereVB(nullptr), _icosphereIB(nullptr), _icosphereIndexCount(0)
 {
     memset(_buffers, 0, sizeof(_buffers));
@@ -113,6 +119,7 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
 
     allocateBuffers();
     generateIcosphere();
+    generateSSAOKernel();
 
     // Compile shaders: read and concatenate all .metal files
     const char* shaderFiles[] = {
@@ -172,16 +179,25 @@ Simulation::~Simulation() {
     }
     if (_icosphereVB) _icosphereVB->release();
     if (_icosphereIB) _icosphereIB->release();
+    if (_ssaoKernelBuf) _ssaoKernelBuf->release();
     if (_shadowMapTex) _shadowMapTex->release();
     if (_hdrTexture) _hdrTexture->release();
     if (_sceneDepthTex) _sceneDepthTex->release();
+    if (_ssaoTexture) _ssaoTexture->release();
+    if (_ssaoBlurTexture) _ssaoBlurTexture->release();
+    if (_bloomTexA) _bloomTexA->release();
+    if (_bloomTexB) _bloomTexB->release();
     if (_entity3DPipeline) _entity3DPipeline->release();
     if (_entityShadowPipeline) _entityShadowPipeline->release();
     if (_food3DPipeline) _food3DPipeline->release();
     if (_foodShadowPipeline) _foodShadowPipeline->release();
     if (_ground3DPipeline) _ground3DPipeline->release();
-    if (_copyPipeline) _copyPipeline->release();
     if (_depthState) _depthState->release();
+    if (_ssaoPipeline) _ssaoPipeline->release();
+    if (_ssaoBlurPipeline) _ssaoBlurPipeline->release();
+    if (_bloomExtractPipeline) _bloomExtractPipeline->release();
+    if (_bloomBlurPipeline) _bloomBlurPipeline->release();
+    if (_compositePipeline) _compositePipeline->release();
 }
 
 // ─── Buffer Allocation ──────────────────────────────────────────────────────
@@ -292,15 +308,63 @@ void Simulation::createPipelines(MTL::Library* lib) {
         desc->release();
     }
 
-    // Copy pipeline (HDR → drawable with gamma correction)
+    // SSAO pipeline (R8Unorm output)
     {
         MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
         desc->setVertexFunction(makeFn("fullscreenVertex"));
-        desc->setFragmentFunction(makeFn("copyFragment"));
+        desc->setFragmentFunction(makeFn("ssaoFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatR8Unorm);
+        NS::Error* err = nullptr;
+        _ssaoPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_ssaoPipeline) fprintf(stderr, "SSAO pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // SSAO blur pipeline (R8Unorm output)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("fullscreenVertex"));
+        desc->setFragmentFunction(makeFn("ssaoBlurFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatR8Unorm);
+        NS::Error* err = nullptr;
+        _ssaoBlurPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_ssaoBlurPipeline) fprintf(stderr, "SSAO blur pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Bloom extract pipeline (half-res RGBA16Float)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("fullscreenVertex"));
+        desc->setFragmentFunction(makeFn("bloomExtract"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        NS::Error* err = nullptr;
+        _bloomExtractPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_bloomExtractPipeline) fprintf(stderr, "bloom extract pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Bloom blur pipeline (half-res RGBA16Float)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("fullscreenVertex"));
+        desc->setFragmentFunction(makeFn("bloomBlur"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        NS::Error* err = nullptr;
+        _bloomBlurPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_bloomBlurPipeline) fprintf(stderr, "bloom blur pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Composite pipeline (final output to BGRA8Unorm drawable)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("fullscreenVertex"));
+        desc->setFragmentFunction(makeFn("compositeFragment"));
         desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
         NS::Error* err = nullptr;
-        _copyPipeline = _device->newRenderPipelineState(desc, &err);
-        if (!_copyPipeline) fprintf(stderr, "copy pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        _compositePipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_compositePipeline) fprintf(stderr, "composite pipeline failed: %s\n", err->localizedDescription()->utf8String());
         desc->release();
     }
 
@@ -893,6 +957,28 @@ void Simulation::generateIcosphere() {
     fprintf(stderr, "Icosphere: %zu vertices, %u indices\n", verts.size(), _icosphereIndexCount);
 }
 
+// ─── SSAO Kernel Generation ─────────────────────────────────────────────────
+
+void Simulation::generateSSAOKernel() {
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
+    std::uniform_real_distribution<float> distNeg(-1.0f, 1.0f);
+
+    const int kernelSize = 16;
+    simd_float3 samples[kernelSize];
+    for (int i = 0; i < kernelSize; i++) {
+        simd_float3 s = simd_make_float3(distNeg(rng), distNeg(rng), dist01(rng));
+        s = simd_normalize(s) * dist01(rng);
+        // Accelerating interpolation: more samples closer to origin
+        float scale = (float)i / (float)kernelSize;
+        scale = 0.1f + scale * scale * 0.9f;
+        s *= scale;
+        samples[i] = s;
+    }
+
+    _ssaoKernelBuf = _device->newBuffer(samples, sizeof(samples), MTL::ResourceStorageModeShared);
+}
+
 // ─── Ensure Textures ────────────────────────────────────────────────────────
 
 void Simulation::ensureTextures(int w, int h) {
@@ -908,11 +994,15 @@ void Simulation::ensureTextures(int w, int h) {
         desc->release();
     }
 
-    // HDR scene texture (recreate on resize)
+    // Screen-size textures (recreate on resize)
     bool needResize = !_hdrTexture || _hdrTexture->width() != (NS::UInteger)w || _hdrTexture->height() != (NS::UInteger)h;
     if (needResize) {
         if (_hdrTexture) _hdrTexture->release();
         if (_sceneDepthTex) _sceneDepthTex->release();
+        if (_ssaoTexture) _ssaoTexture->release();
+        if (_ssaoBlurTexture) _ssaoBlurTexture->release();
+        if (_bloomTexA) _bloomTexA->release();
+        if (_bloomTexB) _bloomTexB->release();
 
         MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
         desc->setWidth(w);
@@ -925,6 +1015,17 @@ void Simulation::ensureTextures(int w, int h) {
 
         desc->setPixelFormat(MTL::PixelFormatDepth32Float);
         _sceneDepthTex = _device->newTexture(desc);
+
+        desc->setPixelFormat(MTL::PixelFormatR8Unorm);
+        _ssaoTexture = _device->newTexture(desc);
+        _ssaoBlurTexture = _device->newTexture(desc);
+
+        // Bloom textures at half resolution
+        desc->setWidth(w / 2);
+        desc->setHeight(h / 2);
+        desc->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        _bloomTexA = _device->newTexture(desc);
+        _bloomTexB = _device->newTexture(desc);
 
         desc->release();
     }
@@ -1047,23 +1148,152 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         sceneEnc->endEncoding();
     }
 
-    // ═══ Pass 2: Copy HDR → Drawable (gamma correction) ═══
+    // ═══ Pass 2: SSAO ═══
+    if (_ssaoPipeline && ssaoEnabled) {
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(_ssaoTexture);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+        rpd->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(1.0, 1.0, 1.0, 1.0));
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
+
+        enc->setRenderPipelineState(_ssaoPipeline);
+
+        SSAOParams ssaoParams = {};
+        ssaoParams.projection = uniforms.viewProj; // View-projection (SSAO works in view space)
+        float fovY = 45.0f * M_PI / 180.0f;
+        float aspect = (float)drawW / (float)drawH;
+        ssaoParams.projScaleX = 1.0f / tanf(fovY * 0.5f) / aspect;
+        ssaoParams.projScaleY = 1.0f / tanf(fovY * 0.5f);
+        ssaoParams.radius = ssaoRadius;
+        ssaoParams.intensity = ssaoIntensity;
+        ssaoParams.bias = 0.025f;
+        ssaoParams.nearZ = uniforms.nearZ;
+        ssaoParams.farZ = uniforms.farZ;
+        ssaoParams.kernelSize = 16;
+        ssaoParams.texelSize = simd_make_float2(1.0f / drawW, 1.0f / drawH);
+
+        enc->setFragmentBytes(&ssaoParams, sizeof(SSAOParams), 0);
+        enc->setFragmentBuffer(_ssaoKernelBuf, 0, 1);
+        enc->setFragmentTexture(_sceneDepthTex, 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+        enc->endEncoding();
+    }
+
+    // ═══ Pass 3: SSAO Blur ═══
+    if (_ssaoBlurPipeline && ssaoEnabled) {
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(_ssaoBlurTexture);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
+
+        enc->setRenderPipelineState(_ssaoBlurPipeline);
+
+        struct { simd_float2 texelSize; } blurParams;
+        blurParams.texelSize = simd_make_float2(1.0f / drawW, 1.0f / drawH);
+
+        enc->setFragmentBytes(&blurParams, sizeof(blurParams), 0);
+        enc->setFragmentTexture(_ssaoTexture, 0);
+        enc->setFragmentTexture(_sceneDepthTex, 1);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+        enc->endEncoding();
+    }
+
+    // ═══ Pass 4: Bloom Extract ═══
+    if (_bloomExtractPipeline) {
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(_bloomTexA);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
+
+        enc->setRenderPipelineState(_bloomExtractPipeline);
+        enc->setFragmentTexture(_hdrTexture, 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+        enc->endEncoding();
+    }
+
+    // ═══ Pass 5: Bloom Blur Horizontal ═══
+    if (_bloomBlurPipeline) {
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(_bloomTexB);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
+
+        enc->setRenderPipelineState(_bloomBlurPipeline);
+
+        struct { simd_float2 direction; } blurH;
+        blurH.direction = simd_make_float2(2.0f / drawW, 0.0f);
+
+        enc->setFragmentBytes(&blurH, sizeof(blurH), 0);
+        enc->setFragmentTexture(_bloomTexA, 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+        enc->endEncoding();
+    }
+
+    // ═══ Pass 6: Bloom Blur Vertical ═══
+    if (_bloomBlurPipeline) {
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(_bloomTexA);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare);
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
+
+        enc->setRenderPipelineState(_bloomBlurPipeline);
+
+        struct { simd_float2 direction; } blurV;
+        blurV.direction = simd_make_float2(0.0f, 2.0f / drawH);
+
+        enc->setFragmentBytes(&blurV, sizeof(blurV), 0);
+        enc->setFragmentTexture(_bloomTexB, 0);
+        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+        enc->endEncoding();
+    }
+
+    // ═══ Pass 7: Composite → Drawable ═══
     {
-        MTL::RenderPassDescriptor* copyRPD = MTL::RenderPassDescriptor::alloc()->init();
-        copyRPD->colorAttachments()->object(0)->setTexture(target);
-        copyRPD->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
-        copyRPD->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(0.0, 0.0, 0.0, 1.0));
-        copyRPD->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+        MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+        rpd->colorAttachments()->object(0)->setTexture(target);
+        rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+        rpd->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(0.0, 0.0, 0.0, 1.0));
+        rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
 
-        MTL::RenderCommandEncoder* copyEnc = cmdBuf->renderCommandEncoder(copyRPD);
-        copyRPD->release();
+        MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
+        rpd->release();
 
-        if (_copyPipeline) {
-            copyEnc->setRenderPipelineState(_copyPipeline);
-            copyEnc->setFragmentTexture(_hdrTexture, 0);
-            copyEnc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+        if (_compositePipeline) {
+            enc->setRenderPipelineState(_compositePipeline);
+
+            CompositeParams compParams = {};
+            compParams.bloomStrength = bloomStrength;
+            compParams.vignetteStrength = vignetteStrength;
+            compParams.chromaticAberration = chromaticAberration;
+            compParams.ssaoEnabled = ssaoEnabled ? 1.0f : 0.0f;
+
+            enc->setFragmentBytes(&compParams, sizeof(CompositeParams), 0);
+            enc->setFragmentTexture(_hdrTexture, 0);
+            enc->setFragmentTexture(_bloomTexA, 1);
+            enc->setFragmentTexture(ssaoEnabled ? _ssaoBlurTexture : _ssaoTexture, 2);
+            enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
         }
 
-        copyEnc->endEncoding();
+        enc->endEncoding();
     }
 }

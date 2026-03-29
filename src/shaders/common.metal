@@ -65,6 +65,27 @@ struct ShadowUniforms {
     float    _pad[3];
 };
 
+struct SSAOParams {
+    float4x4 projection;
+    float    projScaleX;
+    float    projScaleY;
+    float    radius;
+    float    intensity;
+    float    bias;
+    float    nearZ;
+    float    farZ;
+    int      kernelSize;
+    float2   texelSize;
+    float    _pad[2];
+};
+
+struct CompositeParams {
+    float bloomStrength;
+    float vignetteStrength;
+    float chromaticAberration;
+    float ssaoEnabled;
+};
+
 // ─── GPU-side RNG (xorshift32) ───────────────────────────────────────────────
 
 inline uint32_t xorshift32(thread uint32_t& state) {

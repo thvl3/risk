@@ -133,3 +133,24 @@ struct ShadowUniforms {
     float         worldSize;
     float         _pad[3];
 };
+
+struct SSAOParams {
+    simd_float4x4 projection;
+    float         projScaleX;
+    float         projScaleY;
+    float         radius;
+    float         intensity;
+    float         bias;
+    float         nearZ;
+    float         farZ;
+    int32_t       kernelSize;
+    simd_float2   texelSize;
+    float         _pad[2];
+};
+
+struct CompositeParams {
+    float bloomStrength;
+    float vignetteStrength;
+    float chromaticAberration;
+    float ssaoEnabled;
+};

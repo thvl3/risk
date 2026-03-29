@@ -208,7 +208,7 @@ int main(int, char**) {
 
             // Stats panel
         ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(280, 320), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(280, 480), ImGuiCond_FirstUseEver);
         ImGui::Begin("Simulation");
 
         ImGui::Text("Entities: %u", sim.entityCount());
@@ -233,6 +233,15 @@ int main(int, char**) {
         ImGui::Text("Camera: dist=%.0f az=%.1f el=%.1f",
                      camDistance, camAzimuth * 180.0f / M_PI, camElevation * 180.0f / M_PI);
         ImGui::Text("Target: (%.1f, %.1f)", camTargetX, camTargetZ);
+        ImGui::Separator();
+
+        ImGui::Text("Post-Processing");
+        ImGui::Checkbox("SSAO", &sim.ssaoEnabled);
+        ImGui::SliderFloat("SSAO Radius", &sim.ssaoRadius, 0.1f, 5.0f);
+        ImGui::SliderFloat("SSAO Intensity", &sim.ssaoIntensity, 0.5f, 3.0f);
+        ImGui::SliderFloat("Bloom", &sim.bloomStrength, 0.0f, 1.0f);
+        ImGui::SliderFloat("Vignette", &sim.vignetteStrength, 0.0f, 2.0f);
+        ImGui::SliderFloat("Chrom. Aberr.", &sim.chromaticAberration, 0.0f, 0.01f);
 
         ImGui::End();
         ImGui::Render();

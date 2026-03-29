@@ -15,6 +15,14 @@ public:
     uint32_t foodCount()   const { return _params.foodCount; }
     SimParams& params()           { return _params; }
 
+    // Post-processing parameters (exposed for ImGui)
+    bool  ssaoEnabled       = true;
+    float ssaoRadius        = 1.5f;
+    float ssaoIntensity     = 1.5f;
+    float bloomStrength     = 0.3f;
+    float vignetteStrength  = 0.8f;
+    float chromaticAberration = 0.003f;
+
     void reset();
 
 private:
@@ -63,13 +71,26 @@ private:
     MTL::RenderPipelineState*  _food3DPipeline;
     MTL::RenderPipelineState*  _foodShadowPipeline;
     MTL::RenderPipelineState*  _ground3DPipeline;
-    MTL::RenderPipelineState*  _copyPipeline;
     MTL::DepthStencilState*    _depthState;
+
+    // Post-processing
+    MTL::RenderPipelineState*  _ssaoPipeline;
+    MTL::RenderPipelineState*  _ssaoBlurPipeline;
+    MTL::RenderPipelineState*  _bloomExtractPipeline;
+    MTL::RenderPipelineState*  _bloomBlurPipeline;
+    MTL::RenderPipelineState*  _compositePipeline;
 
     // Textures
     MTL::Texture* _shadowMapTex;
     MTL::Texture* _hdrTexture;
     MTL::Texture* _sceneDepthTex;
+    MTL::Texture* _ssaoTexture;
+    MTL::Texture* _ssaoBlurTexture;
+    MTL::Texture* _bloomTexA;
+    MTL::Texture* _bloomTexB;
+
+    // SSAO kernel samples
+    MTL::Buffer* _ssaoKernelBuf;
 
     // Mesh
     MTL::Buffer* _icosphereVB;  // packed_float3[42]
@@ -82,6 +103,7 @@ private:
     void createPipelines(MTL::Library* library);
     void seedInitialState();
     void generateIcosphere();
+    void generateSSAOKernel();
     void ensureTextures(int w, int h);
 
     // Pipeline stage dispatches
