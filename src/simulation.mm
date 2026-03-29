@@ -352,7 +352,31 @@ void Simulation::dispatchNeuralNet(MTL::ComputeCommandEncoder* enc) {
 // ═══ PHYSICS DISPATCH ═══════════════════════════════════════════════════════
 
 void Simulation::dispatchPhysics(MTL::ComputeCommandEncoder* enc) {
-    // TODO: implement physics dispatch (Phase 1, Worktree 3)
+    if (_physicsPipeline) {
+        enc->setComputePipelineState(_physicsPipeline);
+        enc->setBuffer(_buffers[BUF_POSITION],         0, BUF_POSITION);
+        enc->setBuffer(_buffers[BUF_VELOCITY],         0, BUF_VELOCITY);
+        enc->setBuffer(_buffers[BUF_ENERGY],           0, BUF_ENERGY);
+        enc->setBuffer(_buffers[BUF_AGE],              0, BUF_AGE);
+        enc->setBuffer(_buffers[BUF_STATE],            0, BUF_STATE);
+        enc->setBuffer(_buffers[BUF_FOOD_POS],         0, BUF_FOOD_POS);
+        enc->setBuffer(_buffers[BUF_FOOD_ACTIVE],      0, BUF_FOOD_ACTIVE);
+        enc->setBuffer(_buffers[BUF_NEAREST_FOOD],     0, BUF_NEAREST_FOOD);
+        enc->setBuffer(_buffers[BUF_NEAREST_FOOD_IDX], 0, BUF_NEAREST_FOOD_IDX);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
+
+    if (_spawnFoodPipeline) {
+        enc->setComputePipelineState(_spawnFoodPipeline);
+        enc->setBuffer(_buffers[BUF_FOOD_POS],    0, BUF_FOOD_POS);
+        enc->setBuffer(_buffers[BUF_FOOD_ACTIVE], 0, BUF_FOOD_ACTIVE);
+        enc->setBuffer(_buffers[BUF_RNG_STATE],   0, BUF_RNG_STATE);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(_params.maxFood, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
 }
 
 // ═══ COMPACTION DISPATCH ════════════════════════════════════════════════════
