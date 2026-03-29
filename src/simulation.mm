@@ -6,6 +6,9 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
+#include <map>
+#include <algorithm>
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -66,13 +69,25 @@ static size_t bufferSize(BufferIndex idx) {
         case BUF_RNG_STATE:         return MAX_ENTITIES * sizeof(uint32_t);
         case BUF_NEAREST_FOOD_IDX:  return MAX_ENTITIES * sizeof(uint32_t);
         case BUF_NEAREST_MATE_IDX:  return MAX_ENTITIES * sizeof(uint32_t);
+        case BUF_ICOSPHERE_VB:      return 42 * sizeof(float) * 3;  // packed_float3
+        case BUF_ICOSPHERE_IB:      return 240 * sizeof(uint16_t);
+        case BUF_FOOD_HASH_KEYS:    return MAX_FOOD * sizeof(uint32_t);
+        case BUF_FOOD_HASH_VALUES:  return MAX_FOOD * sizeof(uint32_t);
+        case BUF_FOOD_CELL_START:   return GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
+        case BUF_FOOD_CELL_END:     return GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
         default: return 0;
     }
 }
 
 // ─── Constructor ─────────────────────────────────────────────────────────────
 
-Simulation::Simulation(MTL::Device* device) : _device(device) {
+Simulation::Simulation(MTL::Device* device) : _device(device),
+    _entity3DPipeline(nullptr), _entityShadowPipeline(nullptr),
+    _food3DPipeline(nullptr), _foodShadowPipeline(nullptr),
+    _ground3DPipeline(nullptr), _copyPipeline(nullptr), _depthState(nullptr),
+    _shadowMapTex(nullptr), _hdrTexture(nullptr), _sceneDepthTex(nullptr),
+    _icosphereVB(nullptr), _icosphereIB(nullptr), _icosphereIndexCount(0)
+{
     memset(_buffers, 0, sizeof(_buffers));
 
     // Default simulation parameters
@@ -96,6 +111,7 @@ Simulation::Simulation(MTL::Device* device) : _device(device) {
     _params.time           = 0.0f;
 
     allocateBuffers();
+    generateIcosphere();
 
     // Compile shaders: read and concatenate all .metal files
     const char* shaderFiles[] = {
@@ -153,6 +169,18 @@ Simulation::~Simulation() {
     for (int i = 0; i < BUF_COUNT; i++) {
         if (_buffers[i]) _buffers[i]->release();
     }
+    if (_icosphereVB) _icosphereVB->release();
+    if (_icosphereIB) _icosphereIB->release();
+    if (_shadowMapTex) _shadowMapTex->release();
+    if (_hdrTexture) _hdrTexture->release();
+    if (_sceneDepthTex) _sceneDepthTex->release();
+    if (_entity3DPipeline) _entity3DPipeline->release();
+    if (_entityShadowPipeline) _entityShadowPipeline->release();
+    if (_food3DPipeline) _food3DPipeline->release();
+    if (_foodShadowPipeline) _foodShadowPipeline->release();
+    if (_ground3DPipeline) _ground3DPipeline->release();
+    if (_copyPipeline) _copyPipeline->release();
+    if (_depthState) _depthState->release();
 }
 
 // ─── Buffer Allocation ──────────────────────────────────────────────────────
@@ -194,67 +222,89 @@ void Simulation::createPipelines(MTL::Library* lib) {
         return lib->newFunction(s);
     };
 
-    // Entity render pipeline
+    // Entity 3D pipeline (HDR + Depth)
     {
         MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
-        desc->setVertexFunction(makeFn("entityVertex"));
-        desc->setFragmentFunction(makeFn("entityFragment"));
-        desc->setRasterSampleCount(1);
-        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
-        desc->colorAttachments()->object(0)->setBlendingEnabled(true);
-        desc->colorAttachments()->object(0)->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
-        desc->colorAttachments()->object(0)->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
-        desc->colorAttachments()->object(0)->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
-        desc->colorAttachments()->object(0)->setDestinationAlphaBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+        desc->setVertexFunction(makeFn("entityVertex3D"));
+        desc->setFragmentFunction(makeFn("entityFragment3D"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
         desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
-
         NS::Error* err = nullptr;
-        _entityRenderPipeline = _device->newRenderPipelineState(desc, &err);
-        if (!_entityRenderPipeline) {
-            fprintf(stderr, "Entity render pipeline failed: %s\n",
-                    err->localizedDescription()->utf8String());
-        }
+        _entity3DPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_entity3DPipeline) fprintf(stderr, "entity3D pipeline failed: %s\n", err->localizedDescription()->utf8String());
         desc->release();
     }
 
-    // Food render pipeline
+    // Entity shadow pipeline (depth only, no color attachment)
     {
         MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
-        desc->setVertexFunction(makeFn("foodVertex"));
-        desc->setFragmentFunction(makeFn("foodFragment"));
-        desc->setRasterSampleCount(1);
-        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
-        desc->colorAttachments()->object(0)->setBlendingEnabled(true);
-        desc->colorAttachments()->object(0)->setSourceRGBBlendFactor(MTL::BlendFactorSourceAlpha);
-        desc->colorAttachments()->object(0)->setDestinationRGBBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
-        desc->colorAttachments()->object(0)->setSourceAlphaBlendFactor(MTL::BlendFactorOne);
-        desc->colorAttachments()->object(0)->setDestinationAlphaBlendFactor(MTL::BlendFactorOneMinusSourceAlpha);
+        desc->setVertexFunction(makeFn("entityShadowVertex"));
+        desc->setFragmentFunction(nullptr);
         desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
-
+        desc->setRasterizationEnabled(true);
         NS::Error* err = nullptr;
-        _foodRenderPipeline = _device->newRenderPipelineState(desc, &err);
-        if (!_foodRenderPipeline) {
-            fprintf(stderr, "Food render pipeline failed: %s\n",
-                    err->localizedDescription()->utf8String());
-        }
+        _entityShadowPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_entityShadowPipeline) fprintf(stderr, "entityShadow pipeline failed: %s\n", err->localizedDescription()->utf8String());
         desc->release();
     }
 
-    // Background render pipeline
+    // Food 3D pipeline
     {
         MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
-        desc->setVertexFunction(makeFn("backgroundVertex"));
-        desc->setFragmentFunction(makeFn("backgroundFragment"));
-        desc->setRasterSampleCount(1);
-        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+        desc->setVertexFunction(makeFn("food3DVertex"));
+        desc->setFragmentFunction(makeFn("food3DFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
         desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
-
         NS::Error* err = nullptr;
-        _backgroundPipeline = _device->newRenderPipelineState(desc, &err);
-        if (!_backgroundPipeline) {
-            fprintf(stderr, "Background render pipeline failed: %s\n",
-                    err->localizedDescription()->utf8String());
-        }
+        _food3DPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_food3DPipeline) fprintf(stderr, "food3D pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Food shadow pipeline
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("foodShadowVertex"));
+        desc->setFragmentFunction(nullptr);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        desc->setRasterizationEnabled(true);
+        NS::Error* err = nullptr;
+        _foodShadowPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_foodShadowPipeline) fprintf(stderr, "foodShadow pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Ground pipeline
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("ground3DVertex"));
+        desc->setFragmentFunction(makeFn("ground3DFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        NS::Error* err = nullptr;
+        _ground3DPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_ground3DPipeline) fprintf(stderr, "ground3D pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Copy pipeline (HDR → drawable with gamma correction)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("fullscreenVertex"));
+        desc->setFragmentFunction(makeFn("copyFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+        NS::Error* err = nullptr;
+        _copyPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_copyPipeline) fprintf(stderr, "copy pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Depth stencil state
+    {
+        MTL::DepthStencilDescriptor* desc = MTL::DepthStencilDescriptor::alloc()->init();
+        desc->setDepthCompareFunction(MTL::CompareFunctionLess);
+        desc->setDepthWriteEnabled(true);
+        _depthState = _device->newDepthStencilState(desc);
         desc->release();
     }
 }
@@ -646,56 +696,243 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
     }
 }
 
+// ─── Icosphere Generation ───────────────────────────────────────────────────
+
+void Simulation::generateIcosphere() {
+    float t = (1.0f + sqrtf(5.0f)) / 2.0f;
+
+    std::vector<simd_float3> verts = {
+        simd_normalize(simd_make_float3(-1,  t,  0)),
+        simd_normalize(simd_make_float3( 1,  t,  0)),
+        simd_normalize(simd_make_float3(-1, -t,  0)),
+        simd_normalize(simd_make_float3( 1, -t,  0)),
+        simd_normalize(simd_make_float3( 0, -1,  t)),
+        simd_normalize(simd_make_float3( 0,  1,  t)),
+        simd_normalize(simd_make_float3( 0, -1, -t)),
+        simd_normalize(simd_make_float3( 0,  1, -t)),
+        simd_normalize(simd_make_float3( t,  0, -1)),
+        simd_normalize(simd_make_float3( t,  0,  1)),
+        simd_normalize(simd_make_float3(-t,  0, -1)),
+        simd_normalize(simd_make_float3(-t,  0,  1)),
+    };
+
+    std::vector<uint16_t> indices = {
+        0,11,5,  0,5,1,  0,1,7,  0,7,10, 0,10,11,
+        1,5,9,   5,11,4, 11,10,2, 10,7,6, 7,1,8,
+        3,9,4,   3,4,2,  3,2,6,  3,6,8,  3,8,9,
+        4,9,5,   2,4,11, 6,2,10, 8,6,7,  9,8,1,
+    };
+
+    // Subdivide once with midpoint cache
+    std::map<uint32_t, uint16_t> cache;
+    auto getMid = [&](uint16_t a, uint16_t b) -> uint16_t {
+        uint32_t key = ((uint32_t)std::min(a,b) << 16) | (uint32_t)std::max(a,b);
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        simd_float3 mid = simd_normalize((verts[a] + verts[b]) * 0.5f);
+        verts.push_back(mid);
+        uint16_t m = (uint16_t)(verts.size() - 1);
+        cache[key] = m;
+        return m;
+    };
+
+    std::vector<uint16_t> newIndices;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        uint16_t a = indices[i], b = indices[i+1], c = indices[i+2];
+        uint16_t ab = getMid(a, b);
+        uint16_t bc = getMid(b, c);
+        uint16_t ca = getMid(c, a);
+        newIndices.insert(newIndices.end(), {a,ab,ca, b,bc,ab, c,ca,bc, ab,bc,ca});
+    }
+    indices = newIndices;
+
+    _icosphereIndexCount = (uint32_t)indices.size();
+
+    // Upload to GPU buffers
+    struct PackedFloat3 { float x, y, z; };
+    _icosphereVB = _device->newBuffer(verts.size() * sizeof(PackedFloat3), MTL::ResourceStorageModeShared);
+    auto* vbData = (PackedFloat3*)_icosphereVB->contents();
+    for (size_t i = 0; i < verts.size(); i++) {
+        vbData[i] = {verts[i].x, verts[i].y, verts[i].z};
+    }
+
+    _icosphereIB = _device->newBuffer(indices.size() * sizeof(uint16_t), MTL::ResourceStorageModeShared);
+    memcpy(_icosphereIB->contents(), indices.data(), indices.size() * sizeof(uint16_t));
+
+    fprintf(stderr, "Icosphere: %zu vertices, %u indices\n", verts.size(), _icosphereIndexCount);
+}
+
+// ─── Ensure Textures ────────────────────────────────────────────────────────
+
+void Simulation::ensureTextures(int w, int h) {
+    // Shadow map (only create once, fixed size)
+    if (!_shadowMapTex) {
+        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
+        desc->setPixelFormat(MTL::PixelFormatDepth32Float);
+        desc->setWidth(1024);
+        desc->setHeight(1024);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+        _shadowMapTex = _device->newTexture(desc);
+        desc->release();
+    }
+
+    // HDR scene texture (recreate on resize)
+    bool needResize = !_hdrTexture || _hdrTexture->width() != (NS::UInteger)w || _hdrTexture->height() != (NS::UInteger)h;
+    if (needResize) {
+        if (_hdrTexture) _hdrTexture->release();
+        if (_sceneDepthTex) _sceneDepthTex->release();
+
+        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
+        desc->setWidth(w);
+        desc->setHeight(h);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageRenderTarget);
+
+        desc->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        _hdrTexture = _device->newTexture(desc);
+
+        desc->setPixelFormat(MTL::PixelFormatDepth32Float);
+        _sceneDepthTex = _device->newTexture(desc);
+
+        desc->release();
+    }
+}
+
 // ─── Render ─────────────────────────────────────────────────────────────────
 
 void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
-                        MTL::Texture* depthTex, const RenderUniforms& uniforms) {
-    // Upload render uniforms to SimParams buffer slot (reuse for render)
-    // We use a separate constant buffer approach: pass uniforms inline
+                        const RenderUniforms& uniforms, int drawW, int drawH) {
+    ensureTextures(drawW, drawH);
 
-    MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
-    rpd->colorAttachments()->object(0)->setTexture(target);
-    rpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
-    rpd->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(0.04, 0.04, 0.06, 1.0));
-    rpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
-    rpd->depthAttachment()->setTexture(depthTex);
-    rpd->depthAttachment()->setLoadAction(MTL::LoadActionClear);
-    rpd->depthAttachment()->setClearDepth(1.0);
-    rpd->depthAttachment()->setStoreAction(MTL::StoreActionDontCare);
+    // ═══ Pass 0: Shadow Map ═══
+    {
+        MTL::RenderPassDescriptor* shadowRPD = MTL::RenderPassDescriptor::alloc()->init();
+        shadowRPD->depthAttachment()->setTexture(_shadowMapTex);
+        shadowRPD->depthAttachment()->setLoadAction(MTL::LoadActionClear);
+        shadowRPD->depthAttachment()->setClearDepth(1.0);
+        shadowRPD->depthAttachment()->setStoreAction(MTL::StoreActionStore);
 
-    MTL::RenderCommandEncoder* enc = cmdBuf->renderCommandEncoder(rpd);
-    rpd->release();
+        MTL::RenderCommandEncoder* shadowEnc = cmdBuf->renderCommandEncoder(shadowRPD);
+        shadowRPD->release();
+        shadowEnc->setDepthStencilState(_depthState);
+        shadowEnc->setCullMode(MTL::CullModeBack);
 
-    // Background
-    if (_backgroundPipeline) {
-        enc->setRenderPipelineState(_backgroundPipeline);
-        enc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
-        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+        ShadowUniforms shadowU = {};
+        shadowU.lightVP = uniforms.lightVP;
+        shadowU.worldSize = uniforms.worldSize;
+
+        // Draw entities into shadow map
+        if (_entityShadowPipeline) {
+            shadowEnc->setRenderPipelineState(_entityShadowPipeline);
+            shadowEnc->setVertexBuffer(_icosphereVB, 0, 25);
+            shadowEnc->setVertexBuffer(_icosphereIB, 0, 26);
+            shadowEnc->setVertexBuffer(_buffers[BUF_POSITION], 0, 0);
+            shadowEnc->setVertexBuffer(_buffers[BUF_VELOCITY], 0, 1);
+            shadowEnc->setVertexBuffer(_buffers[BUF_ENERGY],   0, 2);
+            shadowEnc->setVertexBuffer(_buffers[BUF_STATE],    0, 4);
+            shadowEnc->setVertexBytes(&shadowU, sizeof(ShadowUniforms), 19);
+            shadowEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _icosphereIndexCount, MTL::IndexTypeUInt16, _icosphereIB, 0,
+                _params.entityCount);
+        }
+
+        // Draw food into shadow map
+        if (_foodShadowPipeline) {
+            shadowEnc->setRenderPipelineState(_foodShadowPipeline);
+            shadowEnc->setVertexBuffer(_icosphereVB, 0, 25);
+            shadowEnc->setVertexBuffer(_icosphereIB, 0, 26);
+            shadowEnc->setVertexBuffer(_buffers[BUF_FOOD_POS],    0, 12);
+            shadowEnc->setVertexBuffer(_buffers[BUF_FOOD_ACTIVE], 0, 13);
+            shadowEnc->setVertexBytes(&shadowU, sizeof(ShadowUniforms), 19);
+            shadowEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _icosphereIndexCount, MTL::IndexTypeUInt16, _icosphereIB, 0,
+                _params.foodCount);
+        }
+
+        shadowEnc->endEncoding();
     }
 
-    // Food
-    if (_foodRenderPipeline) {
-        enc->setRenderPipelineState(_foodRenderPipeline);
-        enc->setVertexBuffer(_buffers[BUF_FOOD_POS],    0, 12);
-        enc->setVertexBuffer(_buffers[BUF_FOOD_ACTIVE], 0, 13);
-        enc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
-        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3,
-                           (NS::UInteger)_params.foodCount);
+    // ═══ Pass 1: HDR Scene ═══
+    {
+        MTL::RenderPassDescriptor* sceneRPD = MTL::RenderPassDescriptor::alloc()->init();
+        sceneRPD->colorAttachments()->object(0)->setTexture(_hdrTexture);
+        sceneRPD->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+        sceneRPD->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(0.6, 0.75, 0.9, 1.0));
+        sceneRPD->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+        sceneRPD->depthAttachment()->setTexture(_sceneDepthTex);
+        sceneRPD->depthAttachment()->setLoadAction(MTL::LoadActionClear);
+        sceneRPD->depthAttachment()->setClearDepth(1.0);
+        sceneRPD->depthAttachment()->setStoreAction(MTL::StoreActionStore);
+
+        MTL::RenderCommandEncoder* sceneEnc = cmdBuf->renderCommandEncoder(sceneRPD);
+        sceneRPD->release();
+        sceneEnc->setDepthStencilState(_depthState);
+        sceneEnc->setCullMode(MTL::CullModeBack);
+
+        // Ground
+        if (_ground3DPipeline) {
+            sceneEnc->setRenderPipelineState(_ground3DPipeline);
+            sceneEnc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentTexture(_shadowMapTex, 0);
+            sceneEnc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)6);
+        }
+
+        // Food
+        if (_food3DPipeline) {
+            sceneEnc->setRenderPipelineState(_food3DPipeline);
+            sceneEnc->setVertexBuffer(_icosphereVB, 0, 25);
+            sceneEnc->setVertexBuffer(_icosphereIB, 0, 26);
+            sceneEnc->setVertexBuffer(_buffers[BUF_FOOD_POS],    0, 12);
+            sceneEnc->setVertexBuffer(_buffers[BUF_FOOD_ACTIVE], 0, 13);
+            sceneEnc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentTexture(_shadowMapTex, 0);
+            sceneEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _icosphereIndexCount, MTL::IndexTypeUInt16, _icosphereIB, 0,
+                _params.foodCount);
+        }
+
+        // Entities
+        if (_entity3DPipeline) {
+            sceneEnc->setRenderPipelineState(_entity3DPipeline);
+            sceneEnc->setVertexBuffer(_icosphereVB, 0, 25);
+            sceneEnc->setVertexBuffer(_icosphereIB, 0, 26);
+            sceneEnc->setVertexBuffer(_buffers[BUF_POSITION], 0, 0);
+            sceneEnc->setVertexBuffer(_buffers[BUF_VELOCITY], 0, 1);
+            sceneEnc->setVertexBuffer(_buffers[BUF_ENERGY],   0, 2);
+            sceneEnc->setVertexBuffer(_buffers[BUF_GENOME],   0, 3);
+            sceneEnc->setVertexBuffer(_buffers[BUF_STATE],    0, 4);
+            sceneEnc->setVertexBuffer(_buffers[BUF_AGE],      0, 5);
+            sceneEnc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentTexture(_shadowMapTex, 0);
+            sceneEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _icosphereIndexCount, MTL::IndexTypeUInt16, _icosphereIB, 0,
+                _params.entityCount);
+        }
+
+        sceneEnc->endEncoding();
     }
 
-    // Entities
-    if (_entityRenderPipeline) {
-        enc->setRenderPipelineState(_entityRenderPipeline);
-        enc->setVertexBuffer(_buffers[BUF_POSITION], 0, 0);
-        enc->setVertexBuffer(_buffers[BUF_VELOCITY], 0, 1);
-        enc->setVertexBuffer(_buffers[BUF_ENERGY],   0, 2);
-        enc->setVertexBuffer(_buffers[BUF_GENOME],   0, 3);
-        enc->setVertexBuffer(_buffers[BUF_STATE],    0, 4);
-        enc->setVertexBuffer(_buffers[BUF_AGE],      0, 5);
-        enc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
-        enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3,
-                           (NS::UInteger)_params.entityCount);
-    }
+    // ═══ Pass 2: Copy HDR → Drawable (gamma correction) ═══
+    {
+        MTL::RenderPassDescriptor* copyRPD = MTL::RenderPassDescriptor::alloc()->init();
+        copyRPD->colorAttachments()->object(0)->setTexture(target);
+        copyRPD->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+        copyRPD->colorAttachments()->object(0)->setClearColor(MTL::ClearColor(0.0, 0.0, 0.0, 1.0));
+        copyRPD->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
 
-    enc->endEncoding();
+        MTL::RenderCommandEncoder* copyEnc = cmdBuf->renderCommandEncoder(copyRPD);
+        copyRPD->release();
+
+        if (_copyPipeline) {
+            copyEnc->setRenderPipelineState(_copyPipeline);
+            copyEnc->setFragmentTexture(_hdrTexture, 0);
+            copyEnc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+        }
+
+        copyEnc->endEncoding();
+    }
 }

@@ -28,15 +28,44 @@ static const int WIN_H = 800;
 
 // ─── Matrix helpers ─────────────────────────────────────────────────────────
 
-static simd_float4x4 ortho2D(float left, float right, float bottom, float top) {
+static simd_float4x4 makePerspective(float fovY, float aspect, float nearZ, float farZ) {
+    float ys = 1.0f / tanf(fovY * 0.5f);
+    float xs = ys / aspect;
+    float zs = farZ / (nearZ - farZ);
+    simd_float4x4 m = {};
+    m.columns[0] = simd_make_float4(xs, 0, 0, 0);
+    m.columns[1] = simd_make_float4(0, ys, 0, 0);
+    m.columns[2] = simd_make_float4(0, 0, zs, -1);
+    m.columns[3] = simd_make_float4(0, 0, zs * nearZ, 0);
+    return m;
+}
+
+static simd_float4x4 makeLookAt(simd_float3 eye, simd_float3 target, simd_float3 up) {
+    simd_float3 z = simd_normalize(eye - target);
+    simd_float3 x = simd_normalize(simd_cross(up, z));
+    simd_float3 y = simd_cross(z, x);
+    simd_float4x4 m = {};
+    m.columns[0] = simd_make_float4(x.x, y.x, z.x, 0);
+    m.columns[1] = simd_make_float4(x.y, y.y, z.y, 0);
+    m.columns[2] = simd_make_float4(x.z, y.z, z.z, 0);
+    m.columns[3] = simd_make_float4(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1);
+    return m;
+}
+
+static simd_float4x4 makeOrtho(float left, float right, float bottom, float top, float nearZ, float farZ) {
     float rl = right - left;
     float tb = top - bottom;
+    float fn = farZ - nearZ;
     simd_float4x4 m = {};
     m.columns[0] = simd_make_float4(2.0f / rl, 0, 0, 0);
     m.columns[1] = simd_make_float4(0, 2.0f / tb, 0, 0);
-    m.columns[2] = simd_make_float4(0, 0, -1, 0);
-    m.columns[3] = simd_make_float4(-(right + left) / rl, -(top + bottom) / tb, 0, 1);
+    m.columns[2] = simd_make_float4(0, 0, -1.0f / fn, 0);
+    m.columns[3] = simd_make_float4(-(right + left) / rl, -(top + bottom) / tb, -nearZ / fn, 1);
     return m;
+}
+
+static simd_float4x4 matmul(simd_float4x4 a, simd_float4x4 b) {
+    return simd_mul(a, b);
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
@@ -70,23 +99,8 @@ int main(int, char**) {
 
     MTL::CommandQueue* cmdQueue = device->newCommandQueue();
 
-    // Create depth texture
     int drawW, drawH;
     SDL_Metal_GetDrawableSize(window, &drawW, &drawH);
-
-    auto makeDepthTex = [&](int w, int h) -> MTL::Texture* {
-        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
-        desc->setPixelFormat(MTL::PixelFormatDepth32Float);
-        desc->setWidth(w);
-        desc->setHeight(h);
-        desc->setStorageMode(MTL::StorageModePrivate);
-        desc->setUsage(MTL::TextureUsageRenderTarget);
-        MTL::Texture* tex = device->newTexture(desc);
-        desc->release();
-        return tex;
-    };
-
-    MTL::Texture* depthTex = makeDepthTex(drawW, drawH);
 
     // ImGui setup
     IMGUI_CHECKVERSION();
@@ -101,9 +115,11 @@ int main(int, char**) {
     // Create simulation
     Simulation sim(device);
 
-    // Camera state
-    float cameraX = 0.0f, cameraY = 0.0f;
-    float zoom = 1.0f;
+    // 3D Camera state
+    float camTargetX = 0.0f, camTargetZ = 0.0f;
+    float camDistance = 400.0f;
+    float camAzimuth = M_PI / 4.0f;    // 45 degrees for isometric
+    float camElevation = M_PI / 6.0f;  // 30 degrees tilt
     bool dragging = false;
     int lastMouseX = 0, lastMouseY = 0;
     bool paused = false;
@@ -146,10 +162,9 @@ int main(int, char**) {
                     if (dragging && !io.WantCaptureMouse) {
                         float dx = (float)(event.motion.x - lastMouseX);
                         float dy = (float)(event.motion.y - lastMouseY);
-                        // Convert screen pixels to world units
-                        float worldPerPixel = (WORLD_SIZE / zoom) / (float)drawW;
-                        cameraX -= dx * worldPerPixel;
-                        cameraY += dy * worldPerPixel; // Y flipped
+                        float worldPerPixel = camDistance / (float)drawW;
+                        camTargetX -= (dx * cosf(camAzimuth) + dy * sinf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
+                        camTargetZ += (dx * sinf(camAzimuth) - dy * cosf(camAzimuth) * sinf(camElevation)) * worldPerPixel;
                         lastMouseX = event.motion.x;
                         lastMouseY = event.motion.y;
                     }
@@ -157,17 +172,15 @@ int main(int, char**) {
 
                 case SDL_MOUSEWHEEL:
                     if (!io.WantCaptureMouse) {
-                        float factor = (event.wheel.y > 0) ? 1.1f : 1.0f / 1.1f;
-                        zoom *= factor;
-                        zoom = fmaxf(0.1f, fminf(zoom, 50.0f));
+                        float factor = (event.wheel.y > 0) ? 0.9f : 1.0f / 0.9f;
+                        camDistance *= factor;
+                        camDistance = fmaxf(10.0f, fminf(camDistance, 2000.0f));
                     }
                     break;
 
                 case SDL_WINDOWEVENT:
                     if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                         SDL_Metal_GetDrawableSize(window, &drawW, &drawH);
-                        if (depthTex) depthTex->release();
-                        depthTex = makeDepthTex(drawW, drawH);
                     }
                     break;
             }
@@ -177,14 +190,14 @@ int main(int, char**) {
         Uint64 now = SDL_GetPerformanceCounter();
         float dt = (float)(now - lastTime) / (float)freq;
         lastTime = now;
-        dt = fminf(dt, 1.0f / 15.0f); // cap at ~15 FPS minimum
+        dt = fminf(dt, 1.0f / 15.0f);
 
         // ─── Metal rendering ────────────────────────────────────────
         @autoreleasepool {
             CA::MetalDrawable* drawable = layer->nextDrawable();
             if (!drawable) continue;
 
-            // ImGui new frame (needs drawable texture)
+            // ImGui new frame
             MTL::RenderPassDescriptor* imguiRPDesc = MTL::RenderPassDescriptor::alloc()->init();
             imguiRPDesc->colorAttachments()->object(0)->setTexture(drawable->texture());
             imguiRPDesc->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionLoad);
@@ -217,7 +230,9 @@ int main(int, char**) {
         ImGui::SliderFloat("Max Speed", &sim.params().maxSpeed, 0.5f, 10.0f);
         ImGui::Separator();
 
-        ImGui::Text("Camera: (%.1f, %.1f) Zoom: %.2f", cameraX, cameraY, zoom);
+        ImGui::Text("Camera: dist=%.0f az=%.1f el=%.1f",
+                     camDistance, camAzimuth * 180.0f / M_PI, camElevation * 180.0f / M_PI);
+        ImGui::Text("Target: (%.1f, %.1f)", camTargetX, camTargetZ);
 
         ImGui::End();
         ImGui::Render();
@@ -229,23 +244,48 @@ int main(int, char**) {
                 sim.step(cmdQueue, dt);
             }
 
-            // Build view-projection matrix (2D orthographic)
+            // ─── 3D Camera computation ──────────────────────────────
+            float cosAz = cosf(camAzimuth), sinAz = sinf(camAzimuth);
+            float cosEl = cosf(camElevation), sinEl = sinf(camElevation);
+            simd_float3 camTarget = simd_make_float3(camTargetX, 0.0f, camTargetZ);
+            simd_float3 camEye = camTarget + simd_make_float3(
+                cosEl * sinAz * camDistance,
+                sinEl * camDistance,
+                cosEl * cosAz * camDistance
+            );
+            simd_float3 camUp = simd_make_float3(0, 1, 0);
+
             float aspect = (float)drawW / (float)drawH;
-            float halfW = (WORLD_SIZE * 0.5f) / zoom;
-            float halfH = halfW / aspect;
+            float nearZ = 1.0f;
+            float farZ = 2000.0f;
+            simd_float4x4 view = makeLookAt(camEye, camTarget, camUp);
+            simd_float4x4 proj = makePerspective(45.0f * M_PI / 180.0f, aspect, nearZ, farZ);
+            simd_float4x4 viewProj = matmul(proj, view);
+
+            // Light VP (orthographic, covers world)
+            simd_float3 lightDir = simd_normalize(simd_make_float3(0.5f, 1.0f, 0.3f));
+            float hw = WORLD_SIZE * 0.6f;
+            simd_float3 lightPos = lightDir * hw;
+            simd_float4x4 lightView = makeLookAt(lightPos, simd_make_float3(0,0,0), simd_make_float3(0,1,0));
+            simd_float4x4 lightProj = makeOrtho(-hw, hw, -hw, hw, 0.1f, hw * 3.0f);
+            simd_float4x4 lightVP = matmul(lightProj, lightView);
 
             RenderUniforms uniforms = {};
-            uniforms.viewProj = ortho2D(cameraX - halfW, cameraX + halfW,
-                                        cameraY - halfH, cameraY + halfH);
+            uniforms.viewProj = viewProj;
+            uniforms.lightVP = lightVP;
+            uniforms.cameraPos = camEye;
             uniforms.worldSize = WORLD_SIZE;
+            uniforms.lightDir = lightDir;
             uniforms.time = sim.params().time;
-            uniforms.zoom = zoom;
-            uniforms.cameraPos = simd_make_float2(cameraX, cameraY);
+            uniforms.zoom = camDistance;
+            uniforms.shadowBias = 0.005f;
+            uniforms.nearZ = nearZ;
+            uniforms.farZ = farZ;
 
             // Render simulation
-            sim.render(cmdBuf, drawable->texture(), depthTex, uniforms);
+            sim.render(cmdBuf, drawable->texture(), uniforms, drawW, drawH);
 
-            // ImGui render pass (reuse the descriptor from NewFrame)
+            // ImGui render pass
             MTL::RenderCommandEncoder* imguiEnc = cmdBuf->renderCommandEncoder(imguiRPDesc);
             imguiRPDesc->release();
 
@@ -264,7 +304,6 @@ int main(int, char**) {
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
 
-    if (depthTex) depthTex->release();
     cmdQueue->release();
     device->release();
 

@@ -77,7 +77,13 @@ enum BufferIndex : uint32_t {
     BUF_NEAREST_FOOD_IDX  = 23,  // uint32_t[MAX_ENTITIES]
     BUF_NEAREST_MATE_IDX  = 24,  // uint32_t[MAX_ENTITIES]
 
-    BUF_COUNT             = 25
+    BUF_ICOSPHERE_VB      = 25,  // packed_float3[42] vertex positions
+    BUF_ICOSPHERE_IB      = 26,  // uint16_t[240] triangle indices
+    BUF_FOOD_HASH_KEYS    = 27,  // for future food spatial hash
+    BUF_FOOD_HASH_VALUES  = 28,
+    BUF_FOOD_CELL_START   = 29,
+    BUF_FOOD_CELL_END     = 30,
+    BUF_COUNT             = 31
 };
 
 // ─── Simulation Parameters (CPU → GPU) ────────────────────────────────────────
@@ -107,10 +113,19 @@ struct SimParams {
 
 struct RenderUniforms {
     simd_float4x4 viewProj;
+    simd_float4x4 lightVP;
+    simd_float3   cameraPos;
     float         worldSize;
+    simd_float3   lightDir;
     float         time;
     float         zoom;
-    float         _pad0;
-    simd_float2   cameraPos;
-    simd_float2   _pad1;
+    float         shadowBias;
+    float         nearZ;
+    float         farZ;
+};
+
+struct ShadowUniforms {
+    simd_float4x4 lightVP;
+    float         worldSize;
+    float         _pad[3];
 };

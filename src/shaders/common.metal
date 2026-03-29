@@ -47,12 +47,21 @@ struct SimParams {
 
 struct RenderUniforms {
     float4x4 viewProj;
+    float4x4 lightVP;
+    float3   cameraPos;
     float    worldSize;
+    float3   lightDir;
     float    time;
     float    zoom;
-    float    _pad0;
-    float2   cameraPos;
-    float2   _pad1;
+    float    shadowBias;
+    float    nearZ;
+    float    farZ;
+};
+
+struct ShadowUniforms {
+    float4x4 lightVP;
+    float    worldSize;
+    float    _pad[3];
 };
 
 // ─── GPU-side RNG (xorshift32) ───────────────────────────────────────────────

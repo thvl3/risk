@@ -1,5 +1,6 @@
-// ═══ RENDERING ═══════════════════════════════════════════════════════════════
-// Instanced rendering for entities and food, background grid
+// ═══ 3D RENDERING ════════════════════════════════════════════════════════════
+// Instanced 3D rendering for entities, food, ground plane with shadow mapping
+// NO #include or using namespace metal — provided by common.metal concatenation
 
 kernel void buildDrawArgs(
     device const uint32_t*  entityCountBuf  [[buffer(16)]],
@@ -14,16 +15,9 @@ kernel void buildDrawArgs(
     args[3] = 0;
 }
 
-// ─── Entity vertex/fragment ─────────────────────────────────────────────────
-
-struct EntityVOut {
-    float4 position [[position]];
-    float3 color;
-    float  alpha;
-};
+// ─── Genome to color ────────────────────────────────────────────────────────
 
 float3 genomeToColor(device const float* genome, uint genomeOffset, float e, float a) {
-    // Hash 8 genome weights for better species color diversity
     float h = fract(genome[genomeOffset]     * 0.1531 +
                     genome[genomeOffset + 1]  * 0.3099 +
                     genome[genomeOffset + 2]  * 0.7137 +
@@ -46,17 +40,14 @@ float3 genomeToColor(device const float* genome, uint genomeOffset, float e, flo
     else                   rgb = float3(c, 0, x);
     rgb += m;
 
-    // Energy brightness: high energy = brighter
     float brightness = clamp(e * 0.6 + 0.4, 0.3, 1.2);
     rgb *= brightness;
 
-    // Low energy: fade to dark gray
     if (e < 0.3) {
         float fade = e / 0.3;
         rgb = mix(float3(0.2, 0.2, 0.25), rgb, fade);
     }
 
-    // Youth brightness boost
     if (a < 0.05) {
         float youth = 1.0 - a / 0.05;
         rgb = mix(rgb, float3(1.0), youth * 0.3);
@@ -65,9 +56,41 @@ float3 genomeToColor(device const float* genome, uint genomeOffset, float e, flo
     return rgb;
 }
 
-vertex EntityVOut entityVertex(
+// ─── 3D Vertex/Fragment Structs ─────────────────────────────────────────────
+
+struct Entity3DVOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+    float3 color;
+    float  energy;
+};
+
+struct Food3DVOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+    float3 color;
+};
+
+struct Ground3DVOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float2 uv;
+};
+
+struct FullscreenVOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+// ─── Entity 3D Vertex Shader ───────────────────────────────────────────────
+
+vertex Entity3DVOut entityVertex3D(
     uint vid                            [[vertex_id]],
     uint iid                            [[instance_id]],
+    device const packed_float3* vertices [[buffer(25)]],
+    device const uint16_t* indices      [[buffer(26)]],
     device const float2* positions      [[buffer(0)]],
     device const float2* velocities     [[buffer(1)]],
     device const float*  energy         [[buffer(2)]],
@@ -76,123 +99,354 @@ vertex EntityVOut entityVertex(
     device const float*  age            [[buffer(5)]],
     constant RenderUniforms& u          [[buffer(19)]])
 {
-    float2 worldPos = positions[iid];
+    uint vertIdx = indices[vid];
+    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 normal = normalize(sphereVert);
+
     float e = energy[iid];
     float2 vel = velocities[iid];
+    float2 simPos = positions[iid];
     uint8_t st = states[iid];
     float a = age[iid];
 
-    // Size: base + energy scaling
-    float size = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
+    // Scale by energy
+    float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
+    if (st & STATE_ATE) baseSize *= 1.3;
 
-    // Size boost if just ate
-    if (st & STATE_ATE) size *= 1.3;
+    // Subtle organic displacement
+    float disp = fract(sin(dot(normal, float3(12.9898, 78.233, 45.164))) * 43758.5453) * 0.05;
+    float radius = baseSize * (1.0 + disp);
 
-    // Heading from velocity (point in movement direction)
-    float heading = 0.0;
-    if (length(vel) > 0.01) {
-        heading = atan2(vel.y, vel.x);
-    }
+    // Rotate around Y by velocity heading
+    float heading = atan2(vel.y, vel.x);
+    float cosH = cos(heading);
+    float sinH = sin(heading);
+    float3 rotatedVert = float3(
+        sphereVert.x * cosH + sphereVert.z * sinH,
+        sphereVert.y,
+        -sphereVert.x * sinH + sphereVert.z * cosH
+    );
+    float3 scaledVert = rotatedVert * radius;
 
-    // Triangle vertex rotated by heading
-    float baseAngle = float(vid) * (2.0 * M_PI_F / 3.0) - M_PI_F / 2.0;
-    float angle = baseAngle + heading;
-    float2 offset = float2(cos(angle), sin(angle)) * size;
-    float2 screenPos = worldPos + offset;
+    // Map sim (x,y) → world (x, height, y)
+    float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
 
-    EntityVOut out;
-    out.position = u.viewProj * float4(screenPos, 0.0, 1.0);
-    out.color = genomeToColor(genomes, iid * GENOME_FLOATS, e, a);
+    // Rotate normal too
+    float3 rotatedNormal = float3(
+        normal.x * cosH + normal.z * sinH,
+        normal.y,
+        -normal.x * sinH + normal.z * cosH
+    );
 
-    // Alpha: energy-based with mate pulsing
-    out.alpha = clamp(e * 2.0, 0.1, 1.0);
-    if (st & STATE_WANTS_MATE) {
-        out.alpha *= (0.8 + 0.2 * sin(u.time * 5.0));
-    }
-
-    // Reproduction flash
+    // Color from genome
+    float3 color = genomeToColor(genomes, iid * GENOME_FLOATS, e, a);
     if (st & STATE_REPRODUCED) {
-        out.color = mix(out.color, float3(1.0, 1.0, 0.5), 0.4);
+        color = mix(color, float3(1.0, 1.0, 0.5), 0.4);
+    }
+    if (st & STATE_WANTS_MATE) {
+        color *= (0.85 + 0.15 * sin(u.time * 5.0));
     }
 
+    Entity3DVOut out;
+    out.position = u.viewProj * float4(worldPos, 1.0);
+    out.worldPos = worldPos;
+    out.normal = normalize(rotatedNormal);
+    out.color = color;
+    out.energy = e;
     return out;
 }
 
-fragment float4 entityFragment(EntityVOut in [[stage_in]])
+// ─── Entity 3D Fragment Shader (PBR) ───────────────────────────────────────
+
+fragment float4 entityFragment3D(Entity3DVOut in [[stage_in]],
+                                 constant RenderUniforms& u [[buffer(19)]],
+                                 depth2d<float> shadowMap [[texture(0)]])
 {
-    return float4(in.color, in.alpha);
+    float3 N = normalize(in.normal);
+    float3 V = normalize(u.cameraPos - in.worldPos);
+    float NdotV = max(dot(N, V), 0.0);
+
+    // Shadow mapping
+    float4 lightClip = u.lightVP * float4(in.worldPos, 1.0);
+    float3 lightNDC = lightClip.xyz / lightClip.w;
+    float2 shadowUV = lightNDC.xy * 0.5 + 0.5;
+    shadowUV.y = 1.0 - shadowUV.y;
+    float currentDepth = lightNDC.z - u.shadowBias;
+
+    constexpr sampler shadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less);
+    float shadow = 0.0;
+    float texelSize = 1.0 / 1024.0;
+    for (int sy = -1; sy <= 1; sy++)
+        for (int sx = -1; sx <= 1; sx++)
+            shadow += shadowMap.sample_compare(shadowSamp, shadowUV + float2(sx, sy) * texelSize, currentDepth);
+    shadow /= 9.0;
+
+    // Three-point lighting
+    float3 keyDir  = normalize(float3(0.5, 1.0, 0.3));
+    float3 keyColor = float3(1.0, 0.95, 0.9);
+    float3 fillDir = normalize(float3(-0.4, 0.3, -0.5));
+    float3 fillColor = float3(0.7, 0.8, 1.0);
+    float3 ambient = float3(0.3, 0.28, 0.25);
+
+    float keyDiff = max(dot(N, keyDir), 0.0);
+    float fillDiff = max(dot(N, fillDir), 0.0);
+
+    float3 diffuse = in.color * (keyDiff * shadow * keyColor * 0.65 + fillDiff * fillColor * 0.12 + ambient);
+
+    // GGX specular
+    float3 H = normalize(V + keyDir);
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotL = max(dot(N, keyDir), 0.0);
+    float roughness = 0.3;
+    float a2 = roughness * roughness;
+    a2 *= a2;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / (M_PI_F * denom * denom);
+    float spec = D * NdotL * shadow;
+
+    // Fresnel (Schlick)
+    float fresnel = pow(1.0 - NdotV, 5.0) * 0.4 + 0.04;
+
+    // Environment reflection
+    float3 R = reflect(-V, N);
+    float3 envColor = mix(float3(0.85, 0.88, 0.95),
+                          float3(0.60, 0.75, 0.98),
+                          smoothstep(-0.3, 1.0, R.y));
+
+    // SSS approximation
+    float sss = pow(1.0 - NdotV, 3.0) * 0.08;
+
+    float3 color = diffuse
+                 + float3(1.0, 0.98, 0.95) * spec * 0.35
+                 + envColor * fresnel * 0.25
+                 + in.color * sss;
+
+    return float4(color, 1.0);
 }
 
-// ─── Food vertex/fragment ───────────────────────────────────────────────────
+// ─── Entity Shadow Vertex Shader ───────────────────────────────────────────
 
-struct FoodVOut {
-    float4 position [[position]];
-    float  pointSize [[point_size]];
-};
-
-vertex FoodVOut foodVertex(
-    uint vid                        [[vertex_id]],
-    uint iid                        [[instance_id]],
-    device const float2* foodPos    [[buffer(12)]],
-    device const uint8_t* foodActive [[buffer(13)]],
-    constant RenderUniforms& u      [[buffer(19)]])
+vertex float4 entityShadowVertex(
+    uint vid                            [[vertex_id]],
+    uint iid                            [[instance_id]],
+    device const packed_float3* vertices [[buffer(25)]],
+    device const uint16_t* indices      [[buffer(26)]],
+    device const float2* positions      [[buffer(0)]],
+    device const float2* velocities     [[buffer(1)]],
+    device const float*  energy         [[buffer(2)]],
+    device const uint8_t* states        [[buffer(4)]],
+    constant ShadowUniforms& u          [[buffer(19)]])
 {
-    float2 worldPos = foodPos[iid];
+    uint vertIdx = indices[vid];
+    float3 sphereVert = float3(vertices[vertIdx]);
+
+    float e = energy[iid];
+    float2 vel = velocities[iid];
+    float2 simPos = positions[iid];
+    uint8_t st = states[iid];
+
+    float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
+    if (st & STATE_ATE) baseSize *= 1.3;
+
+    float heading = atan2(vel.y, vel.x);
+    float cosH = cos(heading);
+    float sinH = sin(heading);
+    float3 rotatedVert = float3(
+        sphereVert.x * cosH + sphereVert.z * sinH,
+        sphereVert.y,
+        -sphereVert.x * sinH + sphereVert.z * cosH
+    );
+    float3 scaledVert = rotatedVert * baseSize;
+
+    float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
+
+    return u.lightVP * float4(worldPos, 1.0);
+}
+
+// ─── Food 3D Vertex Shader ─────────────────────────────────────────────────
+
+vertex Food3DVOut food3DVertex(
+    uint vid                            [[vertex_id]],
+    uint iid                            [[instance_id]],
+    device const packed_float3* vertices [[buffer(25)]],
+    device const uint16_t* indices      [[buffer(26)]],
+    device const float2* foodPos        [[buffer(12)]],
+    device const uint8_t* foodActive    [[buffer(13)]],
+    constant RenderUniforms& u          [[buffer(19)]])
+{
+    uint vertIdx = indices[vid];
+    float3 sphereVert = float3(vertices[vertIdx]);
+    float3 normal = normalize(sphereVert);
+
+    float2 fPos = foodPos[iid];
     bool active = foodActive[iid] != 0;
+    float scale = active ? 0.4 : 0.0;
 
-    float size = active ? 0.4 : 0.0;
-    float angle = float(vid) * (2.0 * M_PI_F / 3.0) - M_PI_F / 2.0;
-    float2 offset = float2(cos(angle), sin(angle)) * size;
-    float2 screenPos = worldPos + offset;
+    float3 scaledVert = sphereVert * scale;
+    float3 worldPos = float3(fPos.x, 0.25, fPos.y) + scaledVert;
 
-    FoodVOut out;
-    out.position = u.viewProj * float4(screenPos, 0.0, 1.0);
-    out.pointSize = 1.0;
+    Food3DVOut out;
+    out.position = u.viewProj * float4(worldPos, 1.0);
+    out.worldPos = worldPos;
+    out.normal = normal;
+    out.color = float3(0.3, 1.0, 0.4);
     return out;
 }
 
-fragment float4 foodFragment(FoodVOut in [[stage_in]])
+// ─── Food 3D Fragment Shader ───────────────────────────────────────────────
+
+fragment float4 food3DFragment(Food3DVOut in [[stage_in]],
+                               constant RenderUniforms& u [[buffer(19)]],
+                               depth2d<float> shadowMap [[texture(0)]])
 {
-    return float4(0.3, 1.0, 0.4, 0.95);
+    float3 N = normalize(in.normal);
+    float3 V = normalize(u.cameraPos - in.worldPos);
+
+    // Shadow
+    float4 lightClip = u.lightVP * float4(in.worldPos, 1.0);
+    float3 lightNDC = lightClip.xyz / lightClip.w;
+    float2 shadowUV = lightNDC.xy * 0.5 + 0.5;
+    shadowUV.y = 1.0 - shadowUV.y;
+    float currentDepth = lightNDC.z - u.shadowBias;
+
+    constexpr sampler shadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less);
+    float shadow = 0.0;
+    float texelSize = 1.0 / 1024.0;
+    for (int sy = -1; sy <= 1; sy++)
+        for (int sx = -1; sx <= 1; sx++)
+            shadow += shadowMap.sample_compare(shadowSamp, shadowUV + float2(sx, sy) * texelSize, currentDepth);
+    shadow /= 9.0;
+
+    // Lighting
+    float3 keyDir  = normalize(float3(0.5, 1.0, 0.3));
+    float keyDiff = max(dot(N, keyDir), 0.0);
+    float3 fillDir = normalize(float3(-0.4, 0.3, -0.5));
+    float fillDiff = max(dot(N, fillDir), 0.0);
+    float3 ambient = float3(0.3, 0.28, 0.25);
+
+    float3 diffuse = in.color * (keyDiff * shadow * 0.65 + fillDiff * 0.12 + ambient);
+
+    // Emissive glow for food
+    float3 emissive = in.color * 0.15;
+
+    return float4(diffuse + emissive, 1.0);
 }
 
-// ─── Background ─────────────────────────────────────────────────────────────
+// ─── Food Shadow Vertex Shader ─────────────────────────────────────────────
 
-struct BGVOut {
-    float4 position [[position]];
-    float2 uv;
-};
-
-vertex BGVOut backgroundVertex(uint vid [[vertex_id]])
+vertex float4 foodShadowVertex(
+    uint vid                            [[vertex_id]],
+    uint iid                            [[instance_id]],
+    device const packed_float3* vertices [[buffer(25)]],
+    device const uint16_t* indices      [[buffer(26)]],
+    device const float2* foodPos        [[buffer(12)]],
+    device const uint8_t* foodActive    [[buffer(13)]],
+    constant ShadowUniforms& u          [[buffer(19)]])
 {
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    BGVOut out;
-    out.position = float4(uv * 2.0 - 1.0, 0.999, 1.0);
-    out.uv = uv;
+    uint vertIdx = indices[vid];
+    float3 sphereVert = float3(vertices[vertIdx]);
+
+    float2 fPos = foodPos[iid];
+    bool active = foodActive[iid] != 0;
+    float scale = active ? 0.4 : 0.0;
+
+    float3 scaledVert = sphereVert * scale;
+    float3 worldPos = float3(fPos.x, 0.25, fPos.y) + scaledVert;
+
+    return u.lightVP * float4(worldPos, 1.0);
+}
+
+// ─── Ground Plane Vertex Shader ────────────────────────────────────────────
+
+vertex Ground3DVOut ground3DVertex(
+    uint vid [[vertex_id]],
+    constant RenderUniforms& u [[buffer(19)]])
+{
+    float hw = u.worldSize * 0.5;
+
+    // Two triangles: 6 vertices for a quad
+    float2 corners[6] = {
+        float2(-hw, -hw), float2( hw, -hw), float2( hw,  hw),
+        float2(-hw, -hw), float2( hw,  hw), float2(-hw,  hw)
+    };
+    float2 uvs[6] = {
+        float2(0, 0), float2(1, 0), float2(1, 1),
+        float2(0, 0), float2(1, 1), float2(0, 1)
+    };
+
+    float2 corner = corners[vid];
+    float3 worldPos = float3(corner.x, 0.0, corner.y);
+
+    Ground3DVOut out;
+    out.position = u.viewProj * float4(worldPos, 1.0);
+    out.worldPos = worldPos;
+    out.uv = uvs[vid];
     return out;
 }
 
-fragment float4 backgroundFragment(BGVOut in [[stage_in]],
-                                    constant RenderUniforms& u [[buffer(19)]])
-{
-    float3 bgColor = mix(float3(0.04, 0.04, 0.06), float3(0.06, 0.06, 0.10), in.uv.y);
+// ─── Ground Plane Fragment Shader ──────────────────────────────────────────
 
-    // Grid overlay: compute world-space position from UV
-    float2 ndc = in.uv * 2.0 - 1.0;
-    float halfW = (u.worldSize * 0.5) / u.zoom;
-    float aspect = 1.6; // approximate, good enough for grid
-    float2 worldPos = u.cameraPos + float2(ndc.x * halfW * aspect, ndc.y * halfW);
+fragment float4 ground3DFragment(Ground3DVOut in [[stage_in]],
+                                 constant RenderUniforms& u [[buffer(19)]],
+                                 depth2d<float> shadowMap [[texture(0)]])
+{
+    // Base earthy color
+    float3 baseColor = float3(0.35, 0.45, 0.3);
+
+    // Noise variation
+    float noise = fract(sin(dot(floor(in.worldPos.xz * 0.5), float2(12.9898, 78.233))) * 43758.5453);
+    baseColor += (noise - 0.5) * 0.06;
 
     // Grid lines at CELL_SIZE intervals
-    float2 gridPos = fmod(abs(worldPos), CELL_SIZE);
-    float lineW = 0.06 * (1.0 / u.zoom); // scale line width with zoom
+    float2 gridPos = fmod(abs(in.worldPos.xz + u.worldSize * 0.5), CELL_SIZE);
+    float lineW = 0.04;
     float gridX = smoothstep(lineW, 0.0, min(gridPos.x, CELL_SIZE - gridPos.x));
     float gridY = smoothstep(lineW, 0.0, min(gridPos.y, CELL_SIZE - gridPos.y));
     float grid = max(gridX, gridY);
+    baseColor += grid * 0.03;
 
-    // Fade grid when zoomed out (only visible when zoomed in)
-    float gridAlpha = clamp((u.zoom - 0.5) * 0.1, 0.0, 0.04);
-    bgColor += grid * gridAlpha;
+    // Shadow
+    float4 lightClip = u.lightVP * float4(in.worldPos, 1.0);
+    float3 lightNDC = lightClip.xyz / lightClip.w;
+    float2 shadowUV = lightNDC.xy * 0.5 + 0.5;
+    shadowUV.y = 1.0 - shadowUV.y;
+    float currentDepth = lightNDC.z - u.shadowBias;
 
-    return float4(bgColor, 1.0);
+    constexpr sampler shadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less);
+    float shadow = 0.0;
+    float texelSize = 1.0 / 1024.0;
+    for (int sy = -1; sy <= 1; sy++)
+        for (int sx = -1; sx <= 1; sx++)
+            shadow += shadowMap.sample_compare(shadowSamp, shadowUV + float2(sx, sy) * texelSize, currentDepth);
+    shadow /= 9.0;
+
+    // Simple ground lighting
+    float3 N = float3(0, 1, 0);
+    float3 keyDir = normalize(float3(0.5, 1.0, 0.3));
+    float keyDiff = max(dot(N, keyDir), 0.0);
+    float3 ambient = float3(0.3, 0.28, 0.25);
+
+    float3 color = baseColor * (keyDiff * shadow * 0.6 + ambient);
+
+    return float4(color, 1.0);
+}
+
+// ─── Fullscreen Copy (HDR → Drawable with gamma) ───────────────────────────
+
+vertex FullscreenVOut fullscreenVertex(uint vid [[vertex_id]])
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    FullscreenVOut out;
+    out.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = float2(uv.x, 1.0 - uv.y);
+    return out;
+}
+
+fragment float4 copyFragment(FullscreenVOut in [[stage_in]],
+                             texture2d<float> hdrTex [[texture(0)]])
+{
+    constexpr sampler samp(filter::linear, address::clamp_to_edge);
+    float3 color = hdrTex.sample(samp, in.uv).rgb;
+    color = pow(clamp(color, 0.0, 1.0), float3(1.0 / 2.2));
+    return float4(color, 1.0);
 }

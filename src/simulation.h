@@ -9,7 +9,7 @@ public:
 
     void step(MTL::CommandQueue* cmdQueue, float dt);
     void render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
-                MTL::Texture* depthTex, const RenderUniforms& uniforms);
+                const RenderUniforms& uniforms, int drawW, int drawH);
 
     uint32_t entityCount() const { return _params.entityCount; }
     uint32_t foodCount()   const { return _params.foodCount; }
@@ -50,15 +50,33 @@ private:
 
     // ═══ RENDERING PIPELINES ═══
     MTL::ComputePipelineState* _buildArgsPipeline;
-    MTL::RenderPipelineState*  _entityRenderPipeline;
-    MTL::RenderPipelineState*  _foodRenderPipeline;
-    MTL::RenderPipelineState*  _backgroundPipeline;
+
+    // 3D Rendering
+    MTL::RenderPipelineState*  _entity3DPipeline;
+    MTL::RenderPipelineState*  _entityShadowPipeline;
+    MTL::RenderPipelineState*  _food3DPipeline;
+    MTL::RenderPipelineState*  _foodShadowPipeline;
+    MTL::RenderPipelineState*  _ground3DPipeline;
+    MTL::RenderPipelineState*  _copyPipeline;
+    MTL::DepthStencilState*    _depthState;
+
+    // Textures
+    MTL::Texture* _shadowMapTex;
+    MTL::Texture* _hdrTexture;
+    MTL::Texture* _sceneDepthTex;
+
+    // Mesh
+    MTL::Buffer* _icosphereVB;  // packed_float3[42]
+    MTL::Buffer* _icosphereIB;  // uint16_t[240]
+    uint32_t     _icosphereIndexCount;
 
     SimParams _params;
 
     void allocateBuffers();
     void createPipelines(MTL::Library* library);
     void seedInitialState();
+    void generateIcosphere();
+    void ensureTextures(int w, int h);
 
     // Pipeline stage dispatches
     void dispatchSpatialHash(MTL::ComputeCommandEncoder* enc);
