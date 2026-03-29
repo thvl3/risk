@@ -28,6 +28,7 @@ private:
     MTL::ComputePipelineState* _clearCellsPipeline;
     MTL::ComputePipelineState* _findCellRangesPipeline;
     MTL::ComputePipelineState* _findNeighborsPipeline;
+    MTL::ComputePipelineState* _bitonicSortPipeline;
 
     // ═══ NEURAL NET PIPELINES ═══
     MTL::ComputePipelineState* _neuralNetPipeline;

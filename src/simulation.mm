@@ -175,6 +175,7 @@ void Simulation::createPipelines(MTL::Library* lib) {
     _clearCellsPipeline      = makeComputePipeline(_device, lib, "clearCellRanges");
     _findCellRangesPipeline  = makeComputePipeline(_device, lib, "findCellRanges");
     _findNeighborsPipeline   = makeComputePipeline(_device, lib, "findNearestNeighbors");
+    _bitonicSortPipeline     = makeComputePipeline(_device, lib, "bitonicSortStep");
     _neuralNetPipeline       = makeComputePipeline(_device, lib, "neuralNetForward");
     _physicsPipeline         = makeComputePipeline(_device, lib, "integratePhysics");
     _spawnFoodPipeline       = makeComputePipeline(_device, lib, "spawnFood");
@@ -330,10 +331,9 @@ static const uint32_t THREADS_PER_GROUP = 256;
 // ═══ SPATIAL HASH DISPATCH ══════════════════════════════════════════════════
 
 void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
-    // TODO: implement full spatial hash dispatch (Phase 1, Worktree 1)
-    // For now, just build hashes so entities have valid hash keys
     if (!_buildHashPipeline) return;
 
+    // 1. Build hash keys + values
     enc->setComputePipelineState(_buildHashPipeline);
     enc->setBuffer(_buffers[BUF_POSITION],    0, BUF_POSITION);
     enc->setBuffer(_buffers[BUF_HASH_KEYS],   0, BUF_HASH_KEYS);
@@ -341,6 +341,69 @@ void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
     enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
     enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
                               MTL::Size(THREADS_PER_GROUP, 1, 1));
+
+    // 2. Bitonic sort
+    if (_bitonicSortPipeline) {
+        uint32_t n = _params.entityCount;
+        uint32_t sortN = 1;
+        while (sortN < n) sortN <<= 1;
+
+        enc->setComputePipelineState(_bitonicSortPipeline);
+        enc->setBuffer(_buffers[BUF_HASH_KEYS],   0, BUF_HASH_KEYS);
+        enc->setBuffer(_buffers[BUF_HASH_VALUES], 0, BUF_HASH_VALUES);
+
+        for (uint32_t blockSize = 2; blockSize <= sortN; blockSize <<= 1) {
+            for (uint32_t subBlockSize = blockSize >> 1; subBlockSize >= 1; subBlockSize >>= 1) {
+                enc->setBytes(&blockSize,    sizeof(uint32_t), 20);
+                enc->setBytes(&subBlockSize, sizeof(uint32_t), 21);
+                enc->setBytes(&n,            sizeof(uint32_t), 22);
+                enc->dispatchThreadgroups(threadgroups(sortN, THREADS_PER_GROUP),
+                                          MTL::Size(THREADS_PER_GROUP, 1, 1));
+            }
+        }
+    }
+
+    // 3. Clear cell ranges
+    if (_clearCellsPipeline) {
+        uint32_t totalCells = GRID_CELLS * GRID_CELLS;
+        enc->setComputePipelineState(_clearCellsPipeline);
+        enc->setBuffer(_buffers[BUF_CELL_START], 0, BUF_CELL_START);
+        enc->setBuffer(_buffers[BUF_CELL_END],   0, BUF_CELL_END);
+        enc->dispatchThreadgroups(threadgroups(totalCells, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
+
+    // 4. Find cell ranges
+    if (_findCellRangesPipeline) {
+        enc->setComputePipelineState(_findCellRangesPipeline);
+        enc->setBuffer(_buffers[BUF_HASH_KEYS],  0, BUF_HASH_KEYS);
+        enc->setBuffer(_buffers[BUF_CELL_START],  0, BUF_CELL_START);
+        enc->setBuffer(_buffers[BUF_CELL_END],    0, BUF_CELL_END);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
+
+    // 5. Find nearest neighbors
+    if (_findNeighborsPipeline) {
+        enc->setComputePipelineState(_findNeighborsPipeline);
+        enc->setBuffer(_buffers[BUF_POSITION],         0, BUF_POSITION);
+        enc->setBuffer(_buffers[BUF_STATE],            0, BUF_STATE);
+        enc->setBuffer(_buffers[BUF_ENERGY],           0, BUF_ENERGY);
+        enc->setBuffer(_buffers[BUF_FOOD_POS],         0, BUF_FOOD_POS);
+        enc->setBuffer(_buffers[BUF_FOOD_ACTIVE],      0, BUF_FOOD_ACTIVE);
+        enc->setBuffer(_buffers[BUF_HASH_KEYS],        0, BUF_HASH_KEYS);
+        enc->setBuffer(_buffers[BUF_HASH_VALUES],      0, BUF_HASH_VALUES);
+        enc->setBuffer(_buffers[BUF_CELL_START],       0, BUF_CELL_START);
+        enc->setBuffer(_buffers[BUF_CELL_END],         0, BUF_CELL_END);
+        enc->setBuffer(_buffers[BUF_NEAREST_FOOD],     0, BUF_NEAREST_FOOD);
+        enc->setBuffer(_buffers[BUF_NEAREST_MATE],     0, BUF_NEAREST_MATE);
+        enc->setBuffer(_buffers[BUF_NEAREST_FOOD_IDX], 0, BUF_NEAREST_FOOD_IDX);
+        enc->setBuffer(_buffers[BUF_NEAREST_MATE_IDX], 0, BUF_NEAREST_MATE_IDX);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
 }
 
 // ═══ NEURAL NET DISPATCH ════════════════════════════════════════════════════

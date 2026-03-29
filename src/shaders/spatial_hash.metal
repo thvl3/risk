@@ -1,7 +1,5 @@
 // ═══ SPATIAL HASH ═════════════════════════════════════════════════════════════
 // Builds spatial grid for O(1) neighbor lookups.
-// Kernels: buildSpatialHash, clearCellRanges, findCellRanges, findNearestNeighbors
-// Sort kernels: radixSortCount, radixSortPrefix, radixSortReorder
 
 kernel void buildSpatialHash(
     device const float2*    positions   [[buffer(0)]],
@@ -13,6 +11,34 @@ kernel void buildSpatialHash(
     if (tid >= params.entityCount) return;
     hashKeys[tid] = hashPosition(positions[tid], params.cellSize, params.gridCells);
     hashValues[tid] = tid;
+}
+
+kernel void bitonicSortStep(
+    device uint32_t*    keys         [[buffer(6)]],
+    device uint32_t*    values       [[buffer(7)]],
+    constant uint32_t&  blockSize    [[buffer(20)]],
+    constant uint32_t&  subBlockSize [[buffer(21)]],
+    constant uint32_t&  entityCount  [[buffer(22)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint i = tid;
+    uint j = subBlockSize;
+    uint partner = i ^ j;
+
+    if (partner <= i || partner >= entityCount) return;
+
+    uint keyI = keys[i];
+    uint keyP = keys[partner];
+
+    bool ascending = ((i & blockSize) == 0);
+    bool doSwap = ascending ? (keyI > keyP) : (keyI < keyP);
+    if (doSwap) {
+        keys[i]      = keyP;
+        keys[partner] = keyI;
+        uint valI = values[i];
+        values[i]       = values[partner];
+        values[partner] = valI;
+    }
 }
 
 kernel void clearCellRanges(
@@ -33,7 +59,15 @@ kernel void findCellRanges(
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= params.entityCount) return;
-    // TODO: implement after sort is working
+
+    uint key = sortedKeys[tid];
+
+    if (tid == 0 || key != sortedKeys[tid - 1]) {
+        cellStart[key] = tid;
+    }
+    if (tid == params.entityCount - 1 || key != sortedKeys[tid + 1]) {
+        cellEnd[key] = tid + 1;
+    }
 }
 
 kernel void findNearestNeighbors(
@@ -54,9 +88,68 @@ kernel void findNearestNeighbors(
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= params.entityCount) return;
-    // TODO: implement spatial neighbor search
-    nearestFood[tid] = float2(0.0);
-    nearestMate[tid] = float2(0.0);
-    nearestFoodIdx[tid] = 0xFFFFFFFF;
-    nearestMateIdx[tid] = 0xFFFFFFFF;
+
+    float2 myPos = positions[tid];
+
+    // Find nearest food (brute force)
+    float bestFoodDist2 = 1e30f;
+    uint  bestFoodIdx   = 0xFFFFFFFF;
+    float2 bestFoodVec  = float2(0.0f);
+
+    for (uint f = 0; f < params.foodCount; f++) {
+        if (foodActive[f] == 0) continue;
+        float2 diff = foodPos[f] - myPos;
+        float d2 = dot(diff, diff);
+        if (d2 < bestFoodDist2) {
+            bestFoodDist2 = d2;
+            bestFoodIdx   = f;
+            bestFoodVec   = diff;
+        }
+    }
+
+    nearestFood[tid]    = bestFoodVec;
+    nearestFoodIdx[tid] = bestFoodIdx;
+
+    // Find nearest mate (spatial hash 3x3 neighborhood)
+    float bestMateDist2 = 1e30f;
+    uint  bestMateIdx   = 0xFFFFFFFF;
+    float2 bestMateVec  = float2(0.0f);
+
+    int2 myCell = int2(floor((myPos + WORLD_SIZE * 0.5f) / params.cellSize));
+    myCell = clamp(myCell, int2(0), int2(int(params.gridCells) - 1));
+
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int cx = myCell.x + dx;
+            int cy = myCell.y + dy;
+            if (cx < 0 || cx >= int(params.gridCells) ||
+                cy < 0 || cy >= int(params.gridCells)) continue;
+
+            uint cellIdx = uint(cy) * params.gridCells + uint(cx);
+            uint cStart = cellStart[cellIdx];
+            if (cStart == 0xFFFFFFFF) continue;
+            uint cEnd = cellEnd[cellIdx];
+
+            for (uint s = cStart; s < cEnd; s++) {
+                uint otherIdx = sortedVals[s];
+                if (otherIdx == tid) continue;
+
+                uint8_t st = states[otherIdx];
+                if (!(st & STATE_ALIVE)) continue;
+                if (!(st & STATE_WANTS_MATE)) continue;
+                if (energy[otherIdx] < params.reproThreshold) continue;
+
+                float2 diff = positions[otherIdx] - myPos;
+                float d2 = dot(diff, diff);
+                if (d2 < bestMateDist2) {
+                    bestMateDist2 = d2;
+                    bestMateIdx   = otherIdx;
+                    bestMateVec   = diff;
+                }
+            }
+        }
+    }
+
+    nearestMate[tid]    = bestMateVec;
+    nearestMateIdx[tid] = bestMateIdx;
 }
