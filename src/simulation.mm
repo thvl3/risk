@@ -179,10 +179,10 @@ void Simulation::createPipelines(MTL::Library* lib) {
     _physicsPipeline         = makeComputePipeline(_device, lib, "integratePhysics");
     _spawnFoodPipeline       = makeComputePipeline(_device, lib, "spawnFood");
     _compactPredicatePipeline = makeComputePipeline(_device, lib, "compactPredicate");
-    _compactUpSweepPipeline  = makeComputePipeline(_device, lib, "compactUpSweep");
-    _compactDownSweepPipeline = makeComputePipeline(_device, lib, "compactDownSweep");
-    _compactScatterPipeline  = makeComputePipeline(_device, lib, "compactScatter");
-    _compactCopyBackPipeline = makeComputePipeline(_device, lib, "compactCopyBack");
+    _compactScatterSmallPipeline  = makeComputePipeline(_device, lib, "compactScatterSmall");
+    _compactCopyBackSmallPipeline = makeComputePipeline(_device, lib, "compactCopyBackSmall");
+    _compactScatterGenomePipeline = makeComputePipeline(_device, lib, "compactScatterGenome");
+    _compactCopyBackGenomePipeline = makeComputePipeline(_device, lib, "compactCopyBackGenome");
     _crossoverPipeline       = makeComputePipeline(_device, lib, "crossoverAndSpawn");
     _mutationPipeline        = makeComputePipeline(_device, lib, "mutateGenome");
     _buildArgsPipeline       = makeComputePipeline(_device, lib, "buildDrawArgs");
@@ -357,8 +357,112 @@ void Simulation::dispatchPhysics(MTL::ComputeCommandEncoder* enc) {
 
 // ═══ COMPACTION DISPATCH ════════════════════════════════════════════════════
 
-void Simulation::dispatchCompaction(MTL::ComputeCommandEncoder* enc) {
-    // TODO: implement stream compaction dispatch (Phase 1, Worktree 4)
+void Simulation::dispatchCompaction(MTL::CommandQueue* cmdQueue) {
+    if (!_compactPredicatePipeline) return;
+
+    // Step 1: GPU predicate kernel
+    {
+        MTL::CommandBuffer* cb = cmdQueue->commandBuffer();
+        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+        enc->setComputePipelineState(_compactPredicatePipeline);
+        enc->setBuffer(_buffers[BUF_STATE],        0, BUF_STATE);
+        enc->setBuffer(_buffers[BUF_ALIVE_PREFIX], 0, BUF_ALIVE_PREFIX);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],   0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(MAX_ENTITIES, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+        enc->endEncoding();
+        cb->commit();
+        cb->waitUntilCompleted();
+    }
+
+    // Step 2: CPU prefix sum (unified memory, <1ms for 65K entries)
+    auto* pred = (uint32_t*)_buffers[BUF_ALIVE_PREFIX]->contents();
+    uint32_t n = _params.entityCount;
+    uint32_t aliveCount = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t val = pred[i];
+        pred[i] = aliveCount;   // exclusive prefix sum
+        aliveCount += val;
+    }
+
+    if (aliveCount == 0 || aliveCount == n) {
+        _params.entityCount = aliveCount;
+        *(uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents() = aliveCount;
+        return; // nothing to compact
+    }
+
+    // Store old count, update to new count for copy-back kernel
+    uint32_t oldCount = n;
+    _params.entityCount = aliveCount;
+    *(uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents() = aliveCount;
+    memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
+
+    // Step 3: GPU scatter small arrays → scratch, then copy back
+    {
+        MTL::CommandBuffer* cb = cmdQueue->commandBuffer();
+        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+
+        // Use oldCount for scatter (source data still at old positions)
+        SimParams scatterParams = _params;
+        scatterParams.entityCount = oldCount;
+        enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
+
+        // Scatter small
+        if (_compactScatterSmallPipeline) {
+            enc->setComputePipelineState(_compactScatterSmallPipeline);
+            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],  0, BUF_ALIVE_PREFIX);
+            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_POSITION],      0, BUF_POSITION);
+            enc->setBuffer(_buffers[BUF_VELOCITY],      0, BUF_VELOCITY);
+            enc->setBuffer(_buffers[BUF_ENERGY],        0, BUF_ENERGY);
+            enc->setBuffer(_buffers[BUF_AGE],           0, BUF_AGE);
+            enc->setBuffer(_buffers[BUF_RNG_STATE],     0, BUF_RNG_STATE);
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+            enc->dispatchThreadgroups(threadgroups(oldCount, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+
+        // Copy back small (uses updated entityCount = aliveCount)
+        if (_compactCopyBackSmallPipeline) {
+            enc->setComputePipelineState(_compactCopyBackSmallPipeline);
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+            enc->setBuffer(_buffers[BUF_POSITION],      0, BUF_POSITION);
+            enc->setBuffer(_buffers[BUF_VELOCITY],      0, BUF_VELOCITY);
+            enc->setBuffer(_buffers[BUF_ENERGY],        0, BUF_ENERGY);
+            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_AGE],           0, BUF_AGE);
+            enc->setBuffer(_buffers[BUF_RNG_STATE],     0, BUF_RNG_STATE);
+            enc->setBuffer(_buffers[BUF_SIM_PARAMS],    0, BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(aliveCount, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+
+        // Scatter genome
+        if (_compactScatterGenomePipeline) {
+            enc->setComputePipelineState(_compactScatterGenomePipeline);
+            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],  0, BUF_ALIVE_PREFIX);
+            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_GENOME],        0, BUF_GENOME);
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+            enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(oldCount, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+
+        // Copy back genome
+        if (_compactCopyBackGenomePipeline) {
+            enc->setComputePipelineState(_compactCopyBackGenomePipeline);
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+            enc->setBuffer(_buffers[BUF_GENOME],        0, BUF_GENOME);
+            enc->setBuffer(_buffers[BUF_SIM_PARAMS],    0, BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(aliveCount, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+
+        enc->endEncoding();
+        cb->commit();
+        cb->waitUntilCompleted();
+    }
 }
 
 // ═══ EVOLUTION DISPATCH ═════════════════════════════════════════════════════
@@ -369,7 +473,7 @@ void Simulation::dispatchEvolution(MTL::ComputeCommandEncoder* enc) {
 
 // ─── Main simulation step ───────────────────────────────────────────────────
 
-void Simulation::step(MTL::CommandBuffer* cmdBuf, float dt) {
+void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
     _params.dt = dt;
     _params.time += dt;
     _params.frameNumber++;
@@ -377,39 +481,42 @@ void Simulation::step(MTL::CommandBuffer* cmdBuf, float dt) {
     // Upload SimParams to GPU
     memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
 
-    // Stage 1: Spatial Hashing
+    // Stages 1-3: Spatial Hash, Neural Net, Physics (single command buffer)
     {
-        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
-        dispatchSpatialHash(enc);
-        enc->endEncoding();
+        MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
+
+        {
+            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+            dispatchSpatialHash(enc);
+            enc->endEncoding();
+        }
+        {
+            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+            dispatchNeuralNet(enc);
+            enc->endEncoding();
+        }
+        {
+            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+            dispatchPhysics(enc);
+            enc->endEncoding();
+        }
+
+        cmdBuf->commit();
+        cmdBuf->waitUntilCompleted();
     }
 
-    // Stage 2: Neural Network
-    {
-        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
-        dispatchNeuralNet(enc);
-        enc->endEncoding();
-    }
+    // Stage 4: Stream Compaction (needs CPU prefix sum between GPU passes)
+    dispatchCompaction(cmdQueue);
 
-    // Stage 3: Physics
+    // Stage 5: Evolution (new command buffer after compaction)
     {
-        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
-        dispatchPhysics(enc);
-        enc->endEncoding();
-    }
-
-    // Stage 4: Stream Compaction
-    {
-        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
-        dispatchCompaction(enc);
-        enc->endEncoding();
-    }
-
-    // Stage 5: Evolution
-    {
+        memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
+        MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
         MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
         dispatchEvolution(enc);
         enc->endEncoding();
+        cmdBuf->commit();
+        cmdBuf->waitUntilCompleted();
     }
 }
 
