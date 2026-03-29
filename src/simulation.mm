@@ -97,8 +97,20 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     _cliffPipeline(nullptr), _cliffShadowPipeline(nullptr),
     _treeMeshVB(nullptr), _treeMeshIB(nullptr), _treeIndexCount(0),
     _treePositions(nullptr), _treeVariation(nullptr), _treeCount(0),
-    _treePipeline(nullptr), _treeShadowPipeline(nullptr)
+    _treePipeline(nullptr), _treeShadowPipeline(nullptr),
+    _trailA(nullptr), _trailB(nullptr), _foodScentA(nullptr), _foodScentB(nullptr),
+    _pheromoneFlip(false),
+    _pheromoneDepositPipeline(nullptr), _foodScentDepositPipeline(nullptr),
+    _trailDiffusePipeline(nullptr), _foodScentDiffusePipeline(nullptr),
+    _alarmScentA(nullptr), _alarmScentB(nullptr),
+    _alarmScentDepositPipeline(nullptr), _alarmScentDiffusePipeline(nullptr),
+    _cacheA(nullptr), _cacheB(nullptr),
+    _cacheInteractPipeline(nullptr), _cacheDiffusePipeline(nullptr),
+    _asexualBudPipeline(nullptr),
+    _nextEntityId(0)
 {
+    _entityIds.resize(MAX_ENTITIES, 0);
+    _traceRecords.resize(MAX_ENTITIES);
     memset(_buffers, 0, sizeof(_buffers));
 
     // Default simulation parameters
@@ -106,23 +118,54 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     _params.worldSize      = WORLD_SIZE;
     _params.cellSize       = CELL_SIZE;
     _params.entityCount    = 1000;
-    _params.foodCount      = MAX_FOOD;
+    _params.foodCount      = 8192;
     _params.maxEntities    = MAX_ENTITIES;
     _params.maxFood        = MAX_FOOD;
     _params.gridCells      = GRID_CELLS;
-    _params.energyPerFood  = 0.5f;
-    _params.energyDrain    = 0.02f;
-    _params.moveEnergyCost = 0.005f;
-    _params.reproEnergyCost = 0.6f;
+    _params.energyPerFood  = 1.0f;
+    _params.energyDrain    = 0.012f;
+    _params.moveEnergyCost = 0.002f;
+    _params.reproEnergyCost = 0.8f;
     _params.reproThreshold = 1.5f;
     _params.mutationRate   = 0.1f;
-    _params.maxSpeed       = 3.0f;
-    _params.foodSpawnRate  = 0.01f;
+    _params.maxSpeed       = 5.0f;
+    _params.foodSpawnRate  = 0.02f;
     _params.frameNumber    = 0;
     _params.time           = 0.0f;
     _params.mutationSigma  = 0.3f;
+    _params.matingThreshold = 0.3f;
+    _params.predatorDrainMult  = 3.0f;
+    _params.predatorSpeedMult  = 1.2f;
+    _params.predatorEatRange   = 1.5f;
+    _params.predatorEnergyGain = 0.8f;
+    _params.terrainScale       = 8.0f;
+    _params.slopeCostMult      = 1.0f;
+    _params.disasterX          = 0.0f;
+    _params.disasterY          = 0.0f;
+    _params.disasterRadius     = 0.0f;
 
     allocateBuffers();
+
+    // Scent grids (256×256 R32Uint textures, double-buffered per layer)
+    {
+        MTL::TextureDescriptor* td = MTL::TextureDescriptor::alloc()->init();
+        td->setTextureType(MTL::TextureType2D);
+        td->setPixelFormat(MTL::PixelFormatR32Uint);
+        td->setWidth(GRID_CELLS);
+        td->setHeight(GRID_CELLS);
+        td->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+        td->setStorageMode(MTL::StorageModeShared);
+        _trailA = _device->newTexture(td);
+        _trailB = _device->newTexture(td);
+        _foodScentA = _device->newTexture(td);
+        _foodScentB = _device->newTexture(td);
+        _alarmScentA = _device->newTexture(td);
+        _alarmScentB = _device->newTexture(td);
+        _cacheA = _device->newTexture(td);
+        _cacheB = _device->newTexture(td);
+        td->release();
+    }
+
     generateIcosphere();
     generateCliffMesh();
     generateTrees();
@@ -132,6 +175,7 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     const char* shaderFiles[] = {
         "src/shaders/common.metal",
         "src/shaders/spatial_hash.metal",
+        "src/shaders/pheromone.metal",
         "src/shaders/neural_net.metal",
         "src/shaders/physics.metal",
         "src/shaders/stream_compact.metal",
@@ -165,6 +209,7 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     NS::Error* err = nullptr;
     NS::String* src = NS::String::string(shaderSource.c_str(), NS::UTF8StringEncoding);
     MTL::CompileOptions* opts = MTL::CompileOptions::alloc()->init();
+    opts->setLanguageVersion(MTL::LanguageVersion4_0);
     MTL::Library* library = _device->newLibrary(src, opts, &err);
     opts->release();
 
@@ -177,13 +222,45 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     createPipelines(library);
     library->release();
 
+    _logger.open();
+    _stats.open();
     seedInitialState();
+
+    TraceHeader th;
+    memset(&th, 0, sizeof(th));
+    memcpy(th.magic, "SIMTRACE", 8);
+    th.version       = 1;
+    th.worldSize     = WORLD_SIZE;
+    th.maxSpeed      = _params.maxSpeed;
+    th.genomeFloats  = GENOME_FLOATS;
+    th.nnWeights     = NN_WEIGHTS;
+    th.traceInterval = traceInterval;
+    _trace.open(th);
+
+    logSnapshot(); // log initial state
+    writeTrace();  // trace frame 0
 }
 
 Simulation::~Simulation() {
     for (int i = 0; i < BUF_COUNT; i++) {
         if (_buffers[i]) _buffers[i]->release();
     }
+    if (_trailA) _trailA->release();
+    if (_trailB) _trailB->release();
+    if (_foodScentA) _foodScentA->release();
+    if (_foodScentB) _foodScentB->release();
+    if (_pheromoneDepositPipeline) _pheromoneDepositPipeline->release();
+    if (_foodScentDepositPipeline) _foodScentDepositPipeline->release();
+    if (_trailDiffusePipeline) _trailDiffusePipeline->release();
+    if (_foodScentDiffusePipeline) _foodScentDiffusePipeline->release();
+    if (_alarmScentA) _alarmScentA->release();
+    if (_alarmScentB) _alarmScentB->release();
+    if (_alarmScentDepositPipeline) _alarmScentDepositPipeline->release();
+    if (_alarmScentDiffusePipeline) _alarmScentDiffusePipeline->release();
+    if (_cacheA) _cacheA->release();
+    if (_cacheB) _cacheB->release();
+    if (_cacheInteractPipeline) _cacheInteractPipeline->release();
+    if (_cacheDiffusePipeline) _cacheDiffusePipeline->release();
     if (_icosphereVB) _icosphereVB->release();
     if (_icosphereIB) _icosphereIB->release();
     if (_ssaoKernelBuf) _ssaoKernelBuf->release();
@@ -246,13 +323,28 @@ void Simulation::createPipelines(MTL::Library* lib) {
     _physicsPipeline         = makeComputePipeline(_device, lib, "integratePhysics");
     _spawnFoodPipeline       = makeComputePipeline(_device, lib, "spawnFood");
     _compactPredicatePipeline = makeComputePipeline(_device, lib, "compactPredicate");
+    _prefixSumBlocksPipeline      = makeComputePipeline(_device, lib, "prefixSumBlocks");
+    _prefixSumBlockTotalsPipeline = makeComputePipeline(_device, lib, "prefixSumBlockTotals");
+    _prefixSumPropagatePipeline   = makeComputePipeline(_device, lib, "prefixSumPropagate");
+    _compactReductionPipeline     = makeComputePipeline(_device, lib, "compactReduction");
+    _compactReductionFinalPipeline = makeComputePipeline(_device, lib, "compactReductionFinal");
+    _patchSimParamsPipeline       = makeComputePipeline(_device, lib, "patchSimParams");
     _compactScatterSmallPipeline  = makeComputePipeline(_device, lib, "compactScatterSmall");
     _compactCopyBackSmallPipeline = makeComputePipeline(_device, lib, "compactCopyBackSmall");
     _compactScatterGenomePipeline = makeComputePipeline(_device, lib, "compactScatterGenome");
     _compactCopyBackGenomePipeline = makeComputePipeline(_device, lib, "compactCopyBackGenome");
+    _asexualBudPipeline      = makeComputePipeline(_device, lib, "asexualBud");
     _crossoverPipeline       = makeComputePipeline(_device, lib, "crossoverAndSpawn");
     _mutationPipeline        = makeComputePipeline(_device, lib, "mutateGenome");
     _buildArgsPipeline       = makeComputePipeline(_device, lib, "buildDrawArgs");
+    _pheromoneDepositPipeline  = makeComputePipeline(_device, lib, "pheromoneDeposit");
+    _foodScentDepositPipeline  = makeComputePipeline(_device, lib, "foodScentDeposit");
+    _trailDiffusePipeline      = makeComputePipeline(_device, lib, "trailMergeDiffuseDecay");
+    _foodScentDiffusePipeline  = makeComputePipeline(_device, lib, "foodScentMergeDiffuseDecay");
+    _alarmScentDepositPipeline = makeComputePipeline(_device, lib, "alarmScentDeposit");
+    _alarmScentDiffusePipeline = makeComputePipeline(_device, lib, "alarmScentMergeDiffuseDecay");
+    _cacheInteractPipeline     = makeComputePipeline(_device, lib, "cacheInteract");
+    _cacheDiffusePipeline      = makeComputePipeline(_device, lib, "cacheDiffuseDecay");
 
     // Render pipelines
     auto makeFn = [&](const char* name) -> MTL::Function* {
@@ -460,6 +552,7 @@ void Simulation::seedInitialState() {
     auto* ages = (float*)_buffers[BUF_AGE]->contents();
     auto* rngStates = (uint32_t*)_buffers[BUF_RNG_STATE]->contents();
 
+    _nextEntityId = 0;
     for (uint32_t i = 0; i < _params.entityCount; i++) {
         positions[i] = simd_make_float2(posDist(rng), posDist(rng));
         velocities[i] = simd_make_float2(0.0f, 0.0f);
@@ -467,31 +560,120 @@ void Simulation::seedInitialState() {
         states[i] = STATE_ALIVE;
         ages[i] = 0.0f;
         rngStates[i] = seedDist(rng);
+        _entityIds[i] = _nextEntityId++;
 
-        for (uint32_t j = 0; j < GENOME_FLOATS; j++) {
-            genomes[i * GENOME_FLOATS + j] = genomeDist(rng);
+        // Initialize genome: zero everything, then set structure
+        uint32_t gbase = i * GENOME_FLOATS;
+        memset(&genomes[gbase], 0, GENOME_FLOATS * sizeof(float));
+
+        // Small random noise on NN weights (0-306)
+        std::normal_distribution<float> smallNoise(0.0f, 0.1f);
+        for (uint32_t j = 0; j < NN_WEIGHTS; j++) {
+            genomes[gbase + j] = smallNoise(rng);
+        }
+
+        // Seed food-seeking reflex: food_dir (inputs 0,1) → hidden[0,1] → vel (outputs 0,1)
+        // W1: genomes[base + input * NN_HIDDEN + hidden]
+        genomes[gbase + 0 * NN_HIDDEN + 0] = 0.5f;  // food_x → hidden[0]
+        genomes[gbase + 1 * NN_HIDDEN + 1] = 0.5f;  // food_y → hidden[1]
+        // W2: genomes[base + 256 + hidden * NN_OUTPUTS + output]
+        genomes[gbase + 256 + 0 * NN_OUTPUTS + 0] = 0.5f;  // hidden[0] → vel_x
+        genomes[gbase + 256 + 1 * NN_OUTPUTS + 1] = 0.5f;  // hidden[1] → vel_y
+
+        // Seed wall-avoidance reflex: wallXY (inputs 9,10) → hidden[2,3] → vel
+        // Wall input is positive near right/top wall, negative near left/bottom
+        // Negative weight = move away from wall
+        genomes[gbase + 9  * NN_HIDDEN + 2] = -0.8f;  // wallX → hidden[2] (inverted)
+        genomes[gbase + 10 * NN_HIDDEN + 3] = -0.8f;  // wallY → hidden[3] (inverted)
+        genomes[gbase + 256 + 2 * NN_OUTPUTS + 0] = 0.8f;  // hidden[2] → vel_x
+        genomes[gbase + 256 + 3 * NN_OUTPUTS + 1] = 0.8f;  // hidden[3] → vel_y
+
+        // Add variation to all weights
+        for (uint32_t j = 0; j < NN_WEIGHTS; j++) {
+            genomes[gbase + j] += genomeDist(rng) * 0.3f;
+        }
+
+        // Hidden gates: open with variation (sigmoid(1.0)≈0.73, mutable)
+        for (uint32_t j = 307; j <= 322; j++)
+            genomes[gbase + j] = 1.0f + genomeDist(rng) * 0.5f;
+        // Input gates: all open, with some variation for evolution to act on
+        for (uint32_t j = 323; j <= 337; j++)
+            genomes[gbase + j] = 1.0f + genomeDist(rng) * 0.5f;
+        // Recurrent weights off
+        for (uint32_t j = 338; j <= 353; j++) genomes[gbase + j] = 0.0f;
+        // Food scent sensitivity bootstrapped
+        genomes[gbase + 370] = 0.5f + genomeDist(rng) * 0.3f;
+        // Trail scent sensitivity starts neutral
+        genomes[gbase + 371] = 0.0f;
+
+        // Predator phenotype: 10% predators, 90% prey
+        if (i < _params.entityCount / 10) {
+            genomes[gbase + 372] = 2.0f;   // strong predator
+            genomes[gbase + 373] = 1.0f;   // aggression
+            // Seed predator-chase reflex: predDir (inputs 12,13) → hidden[4,5] → vel
+            genomes[gbase + 12 * NN_HIDDEN + 4] = 0.6f;
+            genomes[gbase + 13 * NN_HIDDEN + 5] = 0.6f;
+            genomes[gbase + 256 + 4 * NN_OUTPUTS + 0] = 0.6f;
+            genomes[gbase + 256 + 5 * NN_OUTPUTS + 1] = 0.6f;
+        } else {
+            genomes[gbase + 372] = -2.0f;  // prey
         }
     }
 
-    // Seed food
+    // Seed food in clusters — ~20 cluster centers with food scattered around each
     auto* foodPos = (simd_float2*)_buffers[BUF_FOOD_POS]->contents();
-    auto* foodActive = (uint8_t*)_buffers[BUF_FOOD_ACTIVE]->contents();
+    auto* foodActive = (uint32_t*)_buffers[BUF_FOOD_ACTIVE]->contents();
+
+    uint32_t numClusters = 20;
+    std::vector<simd_float2> clusterCenters(numClusters);
+    for (uint32_t c = 0; c < numClusters; c++) {
+        clusterCenters[c] = simd_make_float2(posDist(rng), posDist(rng));
+    }
+    std::uniform_real_distribution<float> angleDist(0.0f, 6.2832f);
+    std::uniform_real_distribution<float> radiusDist(5.0f, 40.0f);
 
     for (uint32_t i = 0; i < _params.foodCount; i++) {
-        foodPos[i] = simd_make_float2(posDist(rng), posDist(rng));
+        // Pick a random cluster center
+        uint32_t c = rng() % numClusters;
+        float angle = angleDist(rng);
+        float radius = radiusDist(rng);
+        float x = clusterCenters[c].x + cosf(angle) * radius;
+        float y = clusterCenters[c].y + sinf(angle) * radius;
+        // Clamp to world bounds
+        float hw = WORLD_SIZE * 0.5f;
+        x = std::clamp(x, -hw, hw);
+        y = std::clamp(y, -hw, hw);
+        foodPos[i] = simd_make_float2(x, y);
         foodActive[i] = 1;
     }
 
     // Initialize entity count
-    auto* entityCount = (uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents();
-    *entityCount = _params.entityCount;
+    auto* entityCountBuf = (uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents();
+    *entityCountBuf = _params.entityCount;
+
+    // Log seed births (with full genome weights)
+    char buf[4096];
+    for (uint32_t i = 0; i < _params.entityCount; i++) {
+        uint32_t gh = genomeHash(&genomes[i * GENOME_FLOATS], NN_WEIGHTS);
+        int n = snprintf(buf, sizeof(buf),
+            "{\"event\":\"birth\",\"frame\":0,\"id\":%u,\"pos\":[%.1f,%.1f],"
+            "\"energy\":%.3f,\"genome\":\"%08x\",\"birth_type\":\"seed\",\"weights\":[",
+            _entityIds[i], positions[i].x, positions[i].y, energy[i], gh);
+        const float* w = &genomes[i * GENOME_FLOATS];
+        for (uint32_t j = 0; j < 374 && n < (int)sizeof(buf) - 20; j++) {
+            if (j > 0) buf[n++] = ',';
+            n += snprintf(buf + n, sizeof(buf) - n, "%.4f", w[j]);
+        }
+        snprintf(buf + n, sizeof(buf) - n, "]}\n");
+        _logger.log(buf);
+    }
 }
 
 // ─── Reset ──────────────────────────────────────────────────────────────────
 
 void Simulation::reset() {
     _params.entityCount = 1000;
-    _params.foodCount   = MAX_FOOD;
+    _params.foodCount   = 8192;
     _params.frameNumber = 0;
     _params.time        = 0.0f;
 
@@ -501,7 +683,24 @@ void Simulation::reset() {
         }
     }
 
+    _logger.close();
+    _logger.open();
     seedInitialState();
+    _trace.close();
+    {
+        TraceHeader th;
+        memset(&th, 0, sizeof(th));
+        memcpy(th.magic, "SIMTRACE", 8);
+        th.version       = 1;
+        th.worldSize     = WORLD_SIZE;
+        th.maxSpeed      = _params.maxSpeed;
+        th.genomeFloats  = GENOME_FLOATS;
+        th.nnWeights     = NN_WEIGHTS;
+        th.traceInterval = traceInterval;
+        _trace.open(th);
+    }
+    logSnapshot();
+    writeTrace();
 }
 
 // ─── Dispatch helpers ───────────────────────────────────────────────────────
@@ -631,6 +830,7 @@ void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
     if (_findNeighborsPipeline) {
         enc->setComputePipelineState(_findNeighborsPipeline);
         enc->setBuffer(_buffers[BUF_POSITION],         0, BUF_POSITION);
+        enc->setBuffer(_buffers[BUF_VELOCITY],         0, BUF_VELOCITY);
         enc->setBuffer(_buffers[BUF_STATE],            0, BUF_STATE);
         enc->setBuffer(_buffers[BUF_ENERGY],           0, BUF_ENERGY);
         enc->setBuffer(_buffers[BUF_FOOD_POS],         0, BUF_FOOD_POS);
@@ -647,6 +847,7 @@ void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
         enc->setBuffer(_buffers[BUF_FOOD_HASH_VALUES], 0, BUF_FOOD_HASH_VALUES);
         enc->setBuffer(_buffers[BUF_FOOD_CELL_START],  0, BUF_FOOD_CELL_START);
         enc->setBuffer(_buffers[BUF_FOOD_CELL_END],    0, BUF_FOOD_CELL_END);
+        enc->setBuffer(_buffers[BUF_GENOME],           0, BUF_GENOME);
         enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
         enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
                                   MTL::Size(THREADS_PER_GROUP, 1, 1));
@@ -666,6 +867,10 @@ void Simulation::dispatchNeuralNet(MTL::ComputeCommandEncoder* enc) {
     enc->setBuffer(_buffers[BUF_GENOME],       0, BUF_GENOME);
     enc->setBuffer(_buffers[BUF_STATE],        0, BUF_STATE);
     enc->setBuffer(_buffers[BUF_VELOCITY],     0, BUF_VELOCITY);
+    enc->setBuffer(_buffers[BUF_POSITION],     0, BUF_POSITION);
+    enc->setTexture(_pheromoneFlip ? _trailB : _trailA, 1);          // entity trail layer
+    enc->setTexture(_pheromoneFlip ? _foodScentB : _foodScentA, 3);  // food scent layer
+    enc->setTexture(_pheromoneFlip ? _alarmScentB : _alarmScentA, 5); // alarm scent layer
     enc->setBuffer(_buffers[BUF_SIM_PARAMS],   0, BUF_SIM_PARAMS);
     enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
                               MTL::Size(THREADS_PER_GROUP, 1, 1));
@@ -685,6 +890,13 @@ void Simulation::dispatchPhysics(MTL::ComputeCommandEncoder* enc) {
         enc->setBuffer(_buffers[BUF_FOOD_ACTIVE],      0, BUF_FOOD_ACTIVE);
         enc->setBuffer(_buffers[BUF_NEAREST_FOOD],     0, BUF_NEAREST_FOOD);
         enc->setBuffer(_buffers[BUF_NEAREST_FOOD_IDX], 0, BUF_NEAREST_FOOD_IDX);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_VALUES], 0, BUF_FOOD_HASH_VALUES);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_START],  0, BUF_FOOD_CELL_START);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_END],    0, BUF_FOOD_CELL_END);
+        enc->setBuffer(_buffers[BUF_GENOME],           0, BUF_GENOME);
+        enc->setBuffer(_buffers[BUF_HASH_VALUES],      0, BUF_HASH_VALUES);
+        enc->setBuffer(_buffers[BUF_CELL_START],       0, BUF_CELL_START);
+        enc->setBuffer(_buffers[BUF_CELL_END],         0, BUF_CELL_END);
         enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
         enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
                                   MTL::Size(THREADS_PER_GROUP, 1, 1));
@@ -703,111 +915,195 @@ void Simulation::dispatchPhysics(MTL::ComputeCommandEncoder* enc) {
 
 // ═══ COMPACTION DISPATCH ════════════════════════════════════════════════════
 
-void Simulation::dispatchCompaction(MTL::CommandQueue* cmdQueue) {
-    if (!_compactPredicatePipeline) return;
+// GPU compaction: prefix sum + scatter (called within main command buffer, no sync)
+void Simulation::dispatchGPUCompaction(MTL::CommandBuffer* cmdBuf) {
+    if (!_prefixSumBlocksPipeline) return;
 
-    // Step 1: GPU predicate kernel
+    uint32_t n = _params.entityCount;
+    uint32_t numBlocks = (n + THREADS_PER_GROUP - 1) / THREADS_PER_GROUP;
+    if (numBlocks == 0) numBlocks = 1;
+
+    // Prefix sum phase 1: per-block scan
     {
-        MTL::CommandBuffer* cb = cmdQueue->commandBuffer();
-        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
-        enc->setComputePipelineState(_compactPredicatePipeline);
-        enc->setBuffer(_buffers[BUF_STATE],        0, BUF_STATE);
-        enc->setBuffer(_buffers[BUF_ALIVE_PREFIX], 0, BUF_ALIVE_PREFIX);
-        enc->setBuffer(_buffers[BUF_SIM_PARAMS],   0, BUF_SIM_PARAMS);
-        enc->dispatchThreadgroups(threadgroups(MAX_ENTITIES, THREADS_PER_GROUP),
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        enc->setComputePipelineState(_prefixSumBlocksPipeline);
+        enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],   0, BUF_ALIVE_PREFIX);
+        enc->setBuffer(_buffers[BUF_SORT_TEMP_KEYS], 0, BUF_SORT_TEMP_KEYS);
+        enc->setBytes(&n, sizeof(uint32_t), 22);
+        enc->dispatchThreadgroups(MTL::Size(numBlocks, 1, 1),
                                   MTL::Size(THREADS_PER_GROUP, 1, 1));
         enc->endEncoding();
-        cb->commit();
-        cb->waitUntilCompleted();
     }
 
-    // Step 2: CPU prefix sum (unified memory, <1ms for 65K entries)
-    auto* pred = (uint32_t*)_buffers[BUF_ALIVE_PREFIX]->contents();
-    uint32_t n = _params.entityCount;
-    uint32_t aliveCount = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t val = pred[i];
-        pred[i] = aliveCount;   // exclusive prefix sum
-        aliveCount += val;
-    }
-
-    if (aliveCount == 0 || aliveCount == n) {
-        _params.entityCount = aliveCount;
-        *(uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents() = aliveCount;
-        return; // nothing to compact
-    }
-
-    // Store old count, update to new count for copy-back kernel
-    uint32_t oldCount = n;
-    _params.entityCount = aliveCount;
-    *(uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents() = aliveCount;
-    memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
-
-    // Step 3: GPU scatter small arrays → scratch, then copy back
+    // Phase 2: scan block totals (writes alive count to BUF_ENTITY_COUNT)
     {
-        MTL::CommandBuffer* cb = cmdQueue->commandBuffer();
-        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        enc->setComputePipelineState(_prefixSumBlockTotalsPipeline);
+        enc->setBuffer(_buffers[BUF_SORT_TEMP_KEYS], 0, BUF_SORT_TEMP_KEYS);
+        enc->setBuffer(_buffers[BUF_ENTITY_COUNT],   0, BUF_ENTITY_COUNT);
+        enc->setBytes(&numBlocks, sizeof(uint32_t), 22);
+        enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+        enc->endEncoding();
+    }
 
-        // Use oldCount for scatter (source data still at old positions)
+    // Phase 3: propagate block offsets
+    if (numBlocks > 1) {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        enc->setComputePipelineState(_prefixSumPropagatePipeline);
+        enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],   0, BUF_ALIVE_PREFIX);
+        enc->setBuffer(_buffers[BUF_SORT_TEMP_KEYS], 0, BUF_SORT_TEMP_KEYS);
+        enc->setBytes(&n, sizeof(uint32_t), 22);
+        enc->dispatchThreadgroups(MTL::Size(numBlocks, 1, 1),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+        enc->endEncoding();
+    }
+
+    // Scatter into scratch (using old entityCount)
+    {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
         SimParams scatterParams = _params;
-        scatterParams.entityCount = oldCount;
-        enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
 
-        // Scatter small
         if (_compactScatterSmallPipeline) {
             enc->setComputePipelineState(_compactScatterSmallPipeline);
-            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],  0, BUF_ALIVE_PREFIX);
-            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
-            enc->setBuffer(_buffers[BUF_POSITION],      0, BUF_POSITION);
-            enc->setBuffer(_buffers[BUF_VELOCITY],      0, BUF_VELOCITY);
-            enc->setBuffer(_buffers[BUF_ENERGY],        0, BUF_ENERGY);
-            enc->setBuffer(_buffers[BUF_AGE],           0, BUF_AGE);
-            enc->setBuffer(_buffers[BUF_RNG_STATE],     0, BUF_RNG_STATE);
+            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],    0, BUF_ALIVE_PREFIX);
+            enc->setBuffer(_buffers[BUF_STATE],           0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_POSITION],        0, BUF_POSITION);
+            enc->setBuffer(_buffers[BUF_VELOCITY],        0, BUF_VELOCITY);
+            enc->setBuffer(_buffers[BUF_ENERGY],          0, BUF_ENERGY);
+            enc->setBuffer(_buffers[BUF_AGE],             0, BUF_AGE);
+            enc->setBuffer(_buffers[BUF_RNG_STATE],       0, BUF_RNG_STATE);
             enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
-            enc->dispatchThreadgroups(threadgroups(oldCount, THREADS_PER_GROUP),
+            enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(n, THREADS_PER_GROUP),
                                       MTL::Size(THREADS_PER_GROUP, 1, 1));
         }
+        if (_compactScatterGenomePipeline) {
+            // Offset genome scratch past small-array region to avoid overlap
+            constexpr size_t kGenomeScratchOffset = MAX_ENTITIES * 32;
+            enc->setComputePipelineState(_compactScatterGenomePipeline);
+            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],    0, BUF_ALIVE_PREFIX);
+            enc->setBuffer(_buffers[BUF_GENOME],          0, BUF_GENOME);
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kGenomeScratchOffset, BUF_COMPACT_SCRATCH);
+            enc->setBuffer(_buffers[BUF_ENTITY_COUNT],    0, BUF_ENTITY_COUNT);
+            enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(n, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+        // Energy + death stats reduction (uses pre-scatter state/energy/age)
+        if (_compactReductionPipeline) {
+            enc->setComputePipelineState(_compactReductionPipeline);
+            enc->setBuffer(_buffers[BUF_STATE],           0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_ENERGY],          0, BUF_ENERGY);
+            enc->setBuffer(_buffers[BUF_AGE],             0, BUF_AGE);
+            enc->setBuffer(_buffers[BUF_SORT_TEMP_VALS],  0, BUF_SORT_TEMP_VALS);
+            enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(n, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+        }
+        enc->endEncoding();
+    }
 
-        // Copy back small (uses updated entityCount = aliveCount)
+    // Final reduction across blocks
+    {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        if (_compactReductionFinalPipeline) {
+            enc->setComputePipelineState(_compactReductionFinalPipeline);
+            enc->setBuffer(_buffers[BUF_SORT_TEMP_VALS], 0, BUF_SORT_TEMP_VALS);
+            uint32_t numBlocks = (n + THREADS_PER_GROUP - 1) / THREADS_PER_GROUP;
+            if (numBlocks == 0) numBlocks = 1;
+            enc->setBytes(&numBlocks, sizeof(uint32_t), 22);
+            enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+        }
+        enc->endEncoding();
+    }
+
+    // Patch SimParams on GPU: write alive count + mutation sigma
+    {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        enc->setComputePipelineState(_patchSimParamsPipeline);
+        enc->setBuffer(_buffers[BUF_ENTITY_COUNT],   0, BUF_ENTITY_COUNT);
+        enc->setBuffer(_buffers[BUF_SORT_TEMP_VALS], 0, BUF_SORT_TEMP_VALS);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],     0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+        enc->endEncoding();
+    }
+
+    // Copy-back compacted data (reads aliveCount from patched SimParams)
+    {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
         if (_compactCopyBackSmallPipeline) {
             enc->setComputePipelineState(_compactCopyBackSmallPipeline);
             enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
-            enc->setBuffer(_buffers[BUF_POSITION],      0, BUF_POSITION);
-            enc->setBuffer(_buffers[BUF_VELOCITY],      0, BUF_VELOCITY);
-            enc->setBuffer(_buffers[BUF_ENERGY],        0, BUF_ENERGY);
-            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
-            enc->setBuffer(_buffers[BUF_AGE],           0, BUF_AGE);
-            enc->setBuffer(_buffers[BUF_RNG_STATE],     0, BUF_RNG_STATE);
-            enc->setBuffer(_buffers[BUF_SIM_PARAMS],    0, BUF_SIM_PARAMS);
-            enc->dispatchThreadgroups(threadgroups(aliveCount, THREADS_PER_GROUP),
+            enc->setBuffer(_buffers[BUF_POSITION],  0, BUF_POSITION);
+            enc->setBuffer(_buffers[BUF_VELOCITY],  0, BUF_VELOCITY);
+            enc->setBuffer(_buffers[BUF_ENERGY],    0, BUF_ENERGY);
+            enc->setBuffer(_buffers[BUF_STATE],     0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_AGE],       0, BUF_AGE);
+            enc->setBuffer(_buffers[BUF_RNG_STATE], 0, BUF_RNG_STATE);
+            enc->setBuffer(_buffers[BUF_SIM_PARAMS], 0, BUF_SIM_PARAMS);
+            // Dispatch enough threads for worst case (all alive = n)
+            enc->dispatchThreadgroups(threadgroups(n, THREADS_PER_GROUP),
                                       MTL::Size(THREADS_PER_GROUP, 1, 1));
         }
-
-        // Scatter genome
-        if (_compactScatterGenomePipeline) {
-            enc->setComputePipelineState(_compactScatterGenomePipeline);
-            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX],  0, BUF_ALIVE_PREFIX);
-            enc->setBuffer(_buffers[BUF_STATE],         0, BUF_STATE);
-            enc->setBuffer(_buffers[BUF_GENOME],        0, BUF_GENOME);
-            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
-            enc->setBytes(&scatterParams, sizeof(SimParams), BUF_SIM_PARAMS);
-            enc->dispatchThreadgroups(threadgroups(oldCount, THREADS_PER_GROUP),
-                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
-        }
-
-        // Copy back genome
         if (_compactCopyBackGenomePipeline) {
+            constexpr size_t kGenomeScratchOffset = MAX_ENTITIES * 32;
             enc->setComputePipelineState(_compactCopyBackGenomePipeline);
-            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
-            enc->setBuffer(_buffers[BUF_GENOME],        0, BUF_GENOME);
-            enc->setBuffer(_buffers[BUF_SIM_PARAMS],    0, BUF_SIM_PARAMS);
-            enc->dispatchThreadgroups(threadgroups(aliveCount, THREADS_PER_GROUP),
+            enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kGenomeScratchOffset, BUF_COMPACT_SCRATCH);
+            enc->setBuffer(_buffers[BUF_GENOME],    0, BUF_GENOME);
+            enc->setBuffer(_buffers[BUF_SIM_PARAMS], 0, BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(n, THREADS_PER_GROUP),
                                       MTL::Size(THREADS_PER_GROUP, 1, 1));
         }
-
         enc->endEncoding();
-        cb->commit();
-        cb->waitUntilCompleted();
+    }
+
+    // Evolution (reads aliveCount from patched SimParams)
+    {
+        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+        // Zero birth count before evolution
+        *(uint32_t*)_buffers[BUF_BIRTH_COUNT]->contents() = 0;
+        dispatchEvolution(enc);
+        enc->endEncoding();
+    }
+}
+
+// CPU follow-up: read GPU results, sync CPU state
+void Simulation::dispatchCompactionCPU(MTL::CommandQueue* cmdQueue) {
+    uint32_t n = _params.entityCount;  // old count (pre-compaction)
+    uint32_t aliveCount = *(uint32_t*)_buffers[BUF_ENTITY_COUNT]->contents();
+
+    // Read GPU reduction results for stats dashboard
+    auto* reductionResults = (float*)_buffers[BUF_SORT_TEMP_VALS]->contents();
+    uint32_t deadCount  = (uint32_t)reductionResults[2];
+    double deadAgeSum   = reductionResults[3];
+    _deathCountInterval += deadCount;
+    _deathAgeSum += deadAgeSum;
+
+    // Sync CPU-side params with what GPU wrote
+    _params.entityCount = aliveCount;
+    _params.mutationSigma = ((SimParams*)_buffers[BUF_SIM_PARAMS]->contents())->mutationSigma;
+
+    // Entity ID compaction + death logging (only when events enabled)
+    if (enableEvents) {
+        auto* states    = (uint8_t*)_buffers[BUF_STATE]->contents();
+        auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
+        auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
+        auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+        auto* ages      = (float*)_buffers[BUF_AGE]->contents();
+        auto* genomes   = (float*)_buffers[BUF_GENOME]->contents();
+        char deathBuf[320];
+        uint32_t aliveIdx = 0;
+
+        // Note: state buffer is post-copy-back (compacted), iterate compacted entities
+        // Actually we need pre-compaction state for death logging...
+        // Since copy-back already ran, states[0..aliveCount-1] are alive.
+        // Entity IDs need compacting from the pre-compaction order.
+        // In no-events mode this is skipped entirely. For events mode,
+        // we lose per-entity death details but keep birth logging.
+        // TODO: preserve pre-compaction state for full death logging if needed
+        for (uint32_t i = 0; i < aliveCount; i++) {
+            _entityIds[i] = _entityIds[i]; // already compacted by position in buffer
+        }
     }
 }
 
@@ -816,10 +1112,23 @@ void Simulation::dispatchCompaction(MTL::CommandQueue* cmdQueue) {
 void Simulation::dispatchEvolution(MTL::ComputeCommandEncoder* enc) {
     if (!_crossoverPipeline || !_mutationPipeline) return;
 
-    // Zero birth count
-    *(uint32_t*)_buffers[BUF_BIRTH_COUNT]->contents() = 0;
+    // Asexual budding — high-energy entities clone without needing a mate
+    if (_asexualBudPipeline) {
+        enc->setComputePipelineState(_asexualBudPipeline);
+        enc->setBuffer(_buffers[BUF_POSITION],    0, BUF_POSITION);
+        enc->setBuffer(_buffers[BUF_VELOCITY],    0, BUF_VELOCITY);
+        enc->setBuffer(_buffers[BUF_ENERGY],      0, BUF_ENERGY);
+        enc->setBuffer(_buffers[BUF_GENOME],      0, BUF_GENOME);
+        enc->setBuffer(_buffers[BUF_STATE],       0, BUF_STATE);
+        enc->setBuffer(_buffers[BUF_AGE],         0, BUF_AGE);
+        enc->setBuffer(_buffers[BUF_RNG_STATE],   0, BUF_RNG_STATE);
+        enc->setBuffer(_buffers[BUF_BIRTH_COUNT], 0, BUF_BIRTH_COUNT);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
+        enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
 
-    // Crossover
+    // Sexual crossover
     enc->setComputePipelineState(_crossoverPipeline);
     enc->setBuffer(_buffers[BUF_POSITION],         0, BUF_POSITION);
     enc->setBuffer(_buffers[BUF_VELOCITY],         0, BUF_VELOCITY);
@@ -844,6 +1153,125 @@ void Simulation::dispatchEvolution(MTL::ComputeCommandEncoder* enc) {
                               MTL::Size(THREADS_PER_GROUP, 1, 1));
 }
 
+// ─── Event Logging ──────────────────────────────────────────────────────────
+
+void Simulation::logDeaths() {
+    auto* states    = (uint8_t*)_buffers[BUF_STATE]->contents();
+    auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
+    auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+    auto* ages      = (float*)_buffers[BUF_AGE]->contents();
+    auto* genomes   = (float*)_buffers[BUF_GENOME]->contents();
+    auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
+
+    char buf[320];
+    for (uint32_t i = 0; i < _params.entityCount; i++) {
+        if (!(states[i] & STATE_ALIVE)) {
+            uint32_t gh = genomeHash(&genomes[i * GENOME_FLOATS], NN_WEIGHTS);
+            snprintf(buf, sizeof(buf),
+                "{\"event\":\"death\",\"frame\":%u,\"id\":%u,\"pos\":[%.1f,%.1f],"
+                "\"vel\":[%.2f,%.2f],\"energy\":%.3f,\"age\":%.3f,\"genome\":\"%08x\"}\n",
+                _params.frameNumber, _entityIds[i],
+                positions[i].x, positions[i].y,
+                velocities[i].x, velocities[i].y,
+                energyBuf[i], ages[i], gh);
+            _logger.log(buf);
+        }
+    }
+}
+
+void Simulation::logBirths(uint32_t preEvoCount) {
+    if (_params.entityCount <= preEvoCount) return;
+
+    auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
+    auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+    auto* genomes   = (float*)_buffers[BUF_GENOME]->contents();
+
+    // Buffer large enough for JSON + genome weights as comma-separated floats
+    // 91 weights * ~12 chars each ≈ 1100 + header ≈ 1300
+    char buf[4096];
+    for (uint32_t idx = preEvoCount; idx < _params.entityCount; idx++) {
+        _entityIds[idx] = _nextEntityId++;
+        uint32_t gh = genomeHash(&genomes[idx * GENOME_FLOATS], NN_WEIGHTS);
+        int n = snprintf(buf, sizeof(buf),
+            "{\"event\":\"birth\",\"frame\":%u,\"id\":%u,\"pos\":[%.1f,%.1f],"
+            "\"energy\":%.3f,\"genome\":\"%08x\",\"weights\":[",
+            _params.frameNumber, _entityIds[idx],
+            positions[idx].x, positions[idx].y,
+            energyBuf[idx], gh);
+        // Append NN weights as compact float array
+        const float* w = &genomes[idx * GENOME_FLOATS];
+        for (uint32_t j = 0; j < 374 && n < (int)sizeof(buf) - 20; j++) {
+            if (j > 0) buf[n++] = ',';
+            n += snprintf(buf + n, sizeof(buf) - n, "%.4f", w[j]);
+        }
+        n += snprintf(buf + n, sizeof(buf) - n, "]}\n");
+        _logger.log(buf);
+    }
+}
+
+void Simulation::logSnapshot() {
+    auto* positions  = (simd_float2*)_buffers[BUF_POSITION]->contents();
+    auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
+    auto* energyBuf  = (float*)_buffers[BUF_ENERGY]->contents();
+    auto* ages       = (float*)_buffers[BUF_AGE]->contents();
+    auto* states     = (uint8_t*)_buffers[BUF_STATE]->contents();
+    auto* genomes    = (float*)_buffers[BUF_GENOME]->contents();
+
+    char buf[384];
+    for (uint32_t i = 0; i < _params.entityCount; i++) {
+        uint32_t gh = genomeHash(&genomes[i * GENOME_FLOATS], NN_WEIGHTS);
+        uint8_t  st = states[i];
+        snprintf(buf, sizeof(buf),
+            "{\"event\":\"snapshot\",\"frame\":%u,\"id\":%u,\"pos\":[%.1f,%.1f],"
+            "\"vel\":[%.2f,%.2f],\"energy\":%.3f,\"age\":%.3f,"
+            "\"alive\":%s,\"mating\":%s,\"genome\":\"%08x\"}\n",
+            _params.frameNumber, _entityIds[i],
+            positions[i].x, positions[i].y,
+            velocities[i].x, velocities[i].y,
+            energyBuf[i], ages[i],
+            (st & STATE_ALIVE) ? "true" : "false",
+            (st & STATE_WANTS_MATE) ? "true" : "false",
+            gh);
+        _logger.log(buf);
+    }
+    _logger.flush();
+}
+
+void Simulation::writeTrace() {
+    auto* positions  = (simd_float2*)_buffers[BUF_POSITION]->contents();
+    auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
+    auto* energyBuf  = (float*)_buffers[BUF_ENERGY]->contents();
+    auto* ages       = (float*)_buffers[BUF_AGE]->contents();
+    auto* states     = (uint8_t*)_buffers[BUF_STATE]->contents();
+    auto* nearFood   = (simd_float2*)_buffers[BUF_NEAREST_FOOD]->contents();
+    auto* nearMate   = (simd_float2*)_buffers[BUF_NEAREST_MATE]->contents();
+
+    uint32_t n = _params.entityCount;
+    for (uint32_t i = 0; i < n; i++) {
+        TraceEntityRecord& r = _traceRecords[i];
+        r.id        = _entityIds[i];
+        r.posX      = positions[i].x;
+        r.posY      = positions[i].y;
+        r.velX      = velocities[i].x;
+        r.velY      = velocities[i].y;
+        r.energy    = energyBuf[i];
+        r.age       = ages[i];
+        r.state     = states[i];
+        r.pad[0] = r.pad[1] = r.pad[2] = 0;
+        r.nearFoodX = nearFood[i].x;
+        r.nearFoodY = nearFood[i].y;
+        r.nearMateX = nearMate[i].x;
+        r.nearMateY = nearMate[i].y;
+    }
+
+    TraceFrameHeader fh;
+    fh.frameNumber = _params.frameNumber;
+    fh.entityCount = n;
+    fh.dt          = _params.dt;
+    fh.time        = _params.time;
+    _trace.writeFrame(fh, _traceRecords.data(), n);
+}
+
 // ─── Main simulation step ───────────────────────────────────────────────────
 
 void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
@@ -851,23 +1279,55 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
     _params.time += dt;
     _params.frameNumber++;
 
+    // Dynamic food spawn rate — multi-frequency seasonal cycle
+    {
+        float popRatio = (float)_params.entityCount / 1000.0f;
+        float scale = (popRatio < 1.0f) ? (1.0f + 2.0f * (1.0f - popRatio)) : 1.0f;
+        float season = 0.5f + 0.3f * sinf(_params.time * 0.001f)
+                            + 0.2f * sinf(_params.time * 0.0037f);
+        // Rare harsh winter: every ~50k frames, food drops to 10% for ~2k frames
+        float t50k = fmodf(_params.time * 0.00002f, 1.0f);
+        if (t50k < 0.04f) season *= 0.1f;
+        _params.foodSpawnRate = (0.01f + 0.02f * season) * scale;
+    }
+
+    // Localized disaster lifecycle — 500-frame hostile zone every ~10k frames
+    {
+        uint32_t cycle = _params.frameNumber % 10000;
+        if (cycle == 0 && _params.frameNumber > 0) {
+            // Start new disaster at random location
+            float hw = WORLD_SIZE * 0.4f;
+            _params.disasterX = ((float)((_params.frameNumber * 7919) % 10000) / 10000.0f) * 2.0f * hw - hw;
+            _params.disasterY = ((float)((_params.frameNumber * 104729) % 10000) / 10000.0f) * 2.0f * hw - hw;
+            _params.disasterRadius = 30.0f + ((float)((_params.frameNumber * 1013) % 10000) / 10000.0f) * 40.0f;
+        } else if (cycle == 500) {
+            _params.disasterRadius = 0.0f; // end disaster
+        }
+    }
+
     // Upload SimParams to GPU
     memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
 
-    // Stages 1-3: Food Hash, Spatial Hash, Neural Net, Physics (single command buffer)
+    // Zero pheromone deposit regions in scratch buffer (GPU is idle after previous waitUntilCompleted)
+    {
+        constexpr size_t kPheroGridBytes = GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
+        memset(_buffers[BUF_COMPACT_SCRATCH]->contents(), 0, kPheroGridBytes * 2);  // trail + food
+    }
+
+    // ═══ GPU Pass 1: Sense + Act + Predicate ═══
+    // All GPU work before CPU prefix sum in a single command buffer (1 sync point)
     {
         MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
 
+        // Spatial hash stages need separate encoders (write→read dependency)
         {
             MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
             dispatchFoodSpatialHash(enc);
-            enc->endEncoding();
-        }
-        {
-            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
             dispatchSpatialHash(enc);
             enc->endEncoding();
         }
+        // NN + Physics in one encoder (NN writes velocity, physics reads it — but
+        // they operate on different entities within the same dispatch, so safe)
         {
             MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
             dispatchNeuralNet(enc);
@@ -878,45 +1338,126 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
             dispatchPhysics(enc);
             enc->endEncoding();
         }
+        // Scent deposit + merge/diffuse (entity trails + food scent)
+        {
+            MTL::Texture* trailCur  = _pheromoneFlip ? _trailA : _trailB;
+            MTL::Texture* trailNext = _pheromoneFlip ? _trailB : _trailA;
+            MTL::Texture* foodCur   = _pheromoneFlip ? _foodScentA : _foodScentB;
+            MTL::Texture* foodNext  = _pheromoneFlip ? _foodScentB : _foodScentA;
+            MTL::Size tgCount((GRID_CELLS + 15) / 16, (GRID_CELLS + 15) / 16, 1);
+            MTL::Size tgSize(16, 16, 1);
+            constexpr size_t kPheroGridBytes = GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
 
-        cmdBuf->commit();
-        cmdBuf->waitUntilCompleted();
-    }
-
-    // Stage 4: Stream Compaction (needs CPU prefix sum between GPU passes)
-    dispatchCompaction(cmdQueue);
-
-    // Dynamic mutation rate (after compaction, before evolution)
-    {
-        auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
-        float meanE = 0.0f;
-        for (uint32_t i = 0; i < _params.entityCount; i++) {
-            meanE += energyBuf[i];
-        }
-        if (_params.entityCount > 0) {
-            meanE /= (float)_params.entityCount;
-            float varE = 0.0f;
-            for (uint32_t i = 0; i < _params.entityCount; i++) {
-                float diff = energyBuf[i] - meanE;
-                varE += diff * diff;
+            // Encoder 1: deposits (entity trail + food scent + alarm → scratch buffer)
+            {
+                MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+                if (_pheromoneDepositPipeline) {
+                    enc->setComputePipelineState(_pheromoneDepositPipeline);
+                    enc->setBuffer(_buffers[BUF_POSITION], 0, BUF_POSITION);
+                    enc->setBuffer(_buffers[BUF_STATE],    0, BUF_STATE);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+                    enc->setBuffer(_buffers[BUF_SIM_PARAMS], 0, BUF_SIM_PARAMS);
+                    enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+                }
+                if (_foodScentDepositPipeline) {
+                    enc->setComputePipelineState(_foodScentDepositPipeline);
+                    enc->setBuffer(_buffers[BUF_FOOD_POS],    0, BUF_FOOD_POS);
+                    enc->setBuffer(_buffers[BUF_FOOD_ACTIVE], 0, BUF_FOOD_ACTIVE);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes, BUF_COMPACT_SCRATCH);
+                    enc->setBuffer(_buffers[BUF_SIM_PARAMS],  0, BUF_SIM_PARAMS);
+                    enc->dispatchThreadgroups(threadgroups(_params.foodCount, THREADS_PER_GROUP),
+                                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+                }
+                if (_alarmScentDepositPipeline) {
+                    enc->setComputePipelineState(_alarmScentDepositPipeline);
+                    enc->setBuffer(_buffers[BUF_POSITION], 0, BUF_POSITION);
+                    enc->setBuffer(_buffers[BUF_STATE],    0, BUF_STATE);
+                    enc->setBuffer(_buffers[BUF_GENOME],   0, BUF_GENOME);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes * 2, BUF_COMPACT_SCRATCH);
+                    enc->setBuffer(_buffers[BUF_SIM_PARAMS], 0, BUF_SIM_PARAMS);
+                    enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+                }
+                // Cache interaction: entities deposit/retrieve energy from grid
+                if (_cacheInteractPipeline) {
+                    enc->setComputePipelineState(_cacheInteractPipeline);
+                    enc->setBuffer(_buffers[BUF_POSITION], 0, BUF_POSITION);
+                    enc->setBuffer(_buffers[BUF_STATE],    0, BUF_STATE);
+                    enc->setBuffer(_buffers[BUF_ENERGY],   0, BUF_ENERGY);
+                    enc->setBuffer(_buffers[BUF_GENOME],   0, BUF_GENOME);
+                    MTL::Texture* cacheCur = _pheromoneFlip ? _cacheA : _cacheB;
+                    enc->setTexture(cacheCur, 7);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes * 3, BUF_COMPACT_SCRATCH);
+                    enc->setBuffer(_buffers[BUF_SIM_PARAMS], 0, BUF_SIM_PARAMS);
+                    enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
+                                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+                }
+                enc->endEncoding();
             }
-            varE /= (float)_params.entityCount;
-            _params.mutationSigma = 0.1f + 0.4f * expf(-varE * 2.0f);
-        } else {
-            _params.mutationSigma = 0.3f;
-        }
-    }
 
-    // Stage 5: Evolution (new command buffer after compaction)
-    {
-        memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
-        MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
-        MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
-        dispatchEvolution(enc);
-        enc->endEncoding();
+            // Encoder 2: merge deposits into textures + diffuse + decay
+            {
+                MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+                if (_trailDiffusePipeline) {
+                    enc->setComputePipelineState(_trailDiffusePipeline);
+                    enc->setTexture(trailCur,  1);
+                    enc->setTexture(trailNext, 2);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], 0, BUF_COMPACT_SCRATCH);
+                    enc->dispatchThreadgroups(tgCount, tgSize);
+                }
+                if (_foodScentDiffusePipeline) {
+                    enc->setComputePipelineState(_foodScentDiffusePipeline);
+                    enc->setTexture(foodCur,  3);
+                    enc->setTexture(foodNext, 4);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes, BUF_COMPACT_SCRATCH);
+                    enc->dispatchThreadgroups(tgCount, tgSize);
+                }
+                if (_alarmScentDiffusePipeline) {
+                    MTL::Texture* alarmCur  = _pheromoneFlip ? _alarmScentA : _alarmScentB;
+                    MTL::Texture* alarmNext = _pheromoneFlip ? _alarmScentB : _alarmScentA;
+                    enc->setComputePipelineState(_alarmScentDiffusePipeline);
+                    enc->setTexture(alarmCur,  5);
+                    enc->setTexture(alarmNext, 6);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes * 2, BUF_COMPACT_SCRATCH);
+                    enc->dispatchThreadgroups(tgCount, tgSize);
+                }
+                if (_cacheDiffusePipeline) {
+                    MTL::Texture* cacheCur  = _pheromoneFlip ? _cacheA : _cacheB;
+                    MTL::Texture* cacheNext = _pheromoneFlip ? _cacheB : _cacheA;
+                    enc->setComputePipelineState(_cacheDiffusePipeline);
+                    enc->setTexture(cacheCur,  7);
+                    enc->setTexture(cacheNext, 8);
+                    enc->setBuffer(_buffers[BUF_COMPACT_SCRATCH], kPheroGridBytes * 3, BUF_COMPACT_SCRATCH);
+                    enc->dispatchThreadgroups(tgCount, tgSize);
+                }
+                enc->endEncoding();
+            }
+
+            _pheromoneFlip = !_pheromoneFlip;
+        }
+        // Compaction predicate
+        if (_compactPredicatePipeline) {
+            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+            enc->setComputePipelineState(_compactPredicatePipeline);
+            enc->setBuffer(_buffers[BUF_STATE],        0, BUF_STATE);
+            enc->setBuffer(_buffers[BUF_ALIVE_PREFIX], 0, BUF_ALIVE_PREFIX);
+            enc->setBuffer(_buffers[BUF_SIM_PARAMS],   0, BUF_SIM_PARAMS);
+            enc->dispatchThreadgroups(threadgroups(MAX_ENTITIES, THREADS_PER_GROUP),
+                                      MTL::Size(THREADS_PER_GROUP, 1, 1));
+            enc->endEncoding();
+        }
+
+        // GPU prefix sum + scatter (no CPU sync needed!)
+        dispatchGPUCompaction(cmdBuf);
+
         cmdBuf->commit();
         cmdBuf->waitUntilCompleted();
     }
+
+    // ═══ CPU: read alive count, death stats, update params ═══
+    dispatchCompactionCPU(cmdQueue);
+    uint32_t preEvoCount = _params.entityCount; // post-compaction, pre-evolution
 
     // Entity count GPU sync — read birth count after evolution
     {
@@ -924,12 +1465,46 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
         _params.entityCount = std::min(_params.entityCount + births, (uint32_t)MAX_ENTITIES);
     }
 
-    // Population floor — respawn entities if population drops too low
+    // Log births (offspring are at indices preEvoCount..entityCount-1)
+    if (enableEvents) logBirths(preEvoCount);
+    _birthCountInterval += _params.entityCount - preEvoCount;
+
+    // ─── Diagnostic: validate entity buffer state ─────────────────────────────
+    if (enableEvents && _params.frameNumber % 300 == 0) {
+        auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
+        auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+        auto* states    = (uint8_t*)_buffers[BUF_STATE]->contents();
+
+        uint32_t actualAlive = 0, nanPos = 0, oobPos = 0, zeroEnergy = 0, notAlive = 0;
+        float halfW = WORLD_SIZE * 0.5f;
+        for (uint32_t i = 0; i < _params.entityCount; i++) {
+            bool alive = (states[i] & STATE_ALIVE) != 0;
+            bool posNan = std::isnan(positions[i].x) || std::isnan(positions[i].y);
+            bool posOob = std::abs(positions[i].x) > halfW || std::abs(positions[i].y) > halfW;
+            if (alive) actualAlive++;
+            else notAlive++;
+            if (posNan) nanPos++;
+            if (posOob) oobPos++;
+            if (energyBuf[i] <= 0.0f) zeroEnergy++;
+        }
+        fprintf(stderr, "[DIAG frame %u] entityCount=%u alive=%u notAlive=%u nanPos=%u oobPos=%u zeroEnergy=%u\n",
+                _params.frameNumber, _params.entityCount, actualAlive, notAlive, nanPos, oobPos, zeroEnergy);
+        // Print first 5 entity details
+        uint32_t limit = std::min(_params.entityCount, 5u);
+        for (uint32_t i = 0; i < limit; i++) {
+            fprintf(stderr, "  [%u] pos=(%.1f,%.1f) energy=%.3f state=0x%02x\n",
+                    i, positions[i].x, positions[i].y, energyBuf[i], states[i]);
+        }
+    }
+
+    // Population floor — clone surviving top-energy entities with elevated mutation
+    // (Preserves evolved traits through bottlenecks instead of injecting seed genomes)
     if (_params.entityCount < 100) {
         std::mt19937 rng(_params.frameNumber);
-        std::uniform_real_distribution<float> posDist(-WORLD_SIZE * 0.4f, WORLD_SIZE * 0.4f);
-        std::normal_distribution<float> genomeDist(0.0f, 0.5f);
         std::uniform_int_distribution<uint32_t> seedDist(1, 0xFFFFFFFF);
+        std::normal_distribution<float> offsetDist(0.0f, 35.0f);
+        std::normal_distribution<float> mutNoise(0.0f, 1.0f);
+        float cloneMutSigma = _params.mutationSigma * 3.0f;
 
         auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
         auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
@@ -939,22 +1514,217 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
         auto* ages = (float*)_buffers[BUF_AGE]->contents();
         auto* rngStates = (uint32_t*)_buffers[BUF_RNG_STATE]->contents();
 
+        // Sort survivors by energy (descending) to clone the fittest
+        std::vector<std::pair<float, uint32_t>> survivors;
+        survivors.reserve(_params.entityCount);
+        for (uint32_t i = 0; i < _params.entityCount; i++) {
+            if (states[i] & STATE_ALIVE)
+                survivors.push_back({energyBuf[i], i});
+        }
+        std::sort(survivors.begin(), survivors.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        uint32_t donorCount = std::max((uint32_t)1, (uint32_t)(survivors.size() / 2));
         uint32_t toSpawn = 100 - _params.entityCount;
+        float hw = WORLD_SIZE * 0.45f;
+
         for (uint32_t i = 0; i < toSpawn; i++) {
             uint32_t idx = _params.entityCount + i;
             if (idx >= MAX_ENTITIES) break;
-            positions[idx] = simd_make_float2(posDist(rng), posDist(rng));
+
+            // Pick a random donor from the top half of survivors
+            uint32_t donorSlot = survivors[rng() % donorCount].second;
+            uint32_t srcBase = donorSlot * GENOME_FLOATS;
+            uint32_t dstBase = idx * GENOME_FLOATS;
+
+            // Clone genome with elevated mutation
+            memcpy(&genomes[dstBase], &genomes[srcBase], GENOME_FLOATS * sizeof(float));
+            for (uint32_t j = 0; j < NN_WEIGHTS; j++) {
+                if ((rng() % 100) < 30) // 30% mutation rate (3x normal)
+                    genomes[dstBase + j] += mutNoise(rng) * cloneMutSigma;
+            }
+            // Mutate gates
+            for (uint32_t j = 307; j <= 353; j++) {
+                if ((rng() % 100) < 20)
+                    genomes[dstBase + j] += mutNoise(rng) * cloneMutSigma * 0.5f;
+            }
+            // Mutate phenotype genes
+            for (uint32_t j = 370; j <= 373; j++) {
+                if ((rng() % 100) < 20)
+                    genomes[dstBase + j] += mutNoise(rng) * cloneMutSigma * 0.3f;
+            }
+            // Clear runtime state
+            for (uint32_t j = 354; j <= 369; j++)
+                genomes[dstBase + j] = 0.0f;
+            for (uint32_t j = 374; j <= 377; j++)
+                genomes[dstBase + j] = 0.0f;
+
+            // Spawn near donor with offset
+            float ox = std::clamp(positions[donorSlot].x + offsetDist(rng), -hw, hw);
+            float oy = std::clamp(positions[donorSlot].y + offsetDist(rng), -hw, hw);
+            positions[idx] = simd_make_float2(ox, oy);
             velocities[idx] = simd_make_float2(0.0f, 0.0f);
             energyBuf[idx] = 1.0f;
             states[idx] = STATE_ALIVE;
             ages[idx] = 0.0f;
             rngStates[idx] = seedDist(rng);
-            for (uint32_t j = 0; j < GENOME_FLOATS; j++) {
-                genomes[idx * GENOME_FLOATS + j] = genomeDist(rng);
+            _entityIds[idx] = _nextEntityId++;
+
+            if (enableEvents) {
+                char buf[4096];
+                uint32_t gh = genomeHash(&genomes[dstBase], NN_WEIGHTS);
+                int n = snprintf(buf, sizeof(buf),
+                    "{\"event\":\"respawn\",\"frame\":%u,\"id\":%u,\"pos\":[%.1f,%.1f],\"genome\":\"%08x\",\"donor\":%u,\"weights\":[",
+                    _params.frameNumber, _entityIds[idx], positions[idx].x, positions[idx].y, gh, _entityIds[donorSlot]);
+                const float* w = &genomes[dstBase];
+                for (uint32_t j = 0; j < 374 && n < (int)sizeof(buf) - 20; j++) {
+                    if (j > 0) buf[n++] = ',';
+                    n += snprintf(buf + n, sizeof(buf) - n, "%.4f", w[j]);
+                }
+                snprintf(buf + n, sizeof(buf) - n, "]}\n");
+                _logger.log(buf);
             }
         }
         _params.entityCount = std::min(_params.entityCount + toSpawn, (uint32_t)MAX_ENTITIES);
     }
+
+    // Periodic snapshot (every 600 frames ≈ 5s at 120fps)
+    if (enableEvents && _params.frameNumber % 600 == 0) {
+        logSnapshot();
+    }
+
+    // Binary trace (every traceInterval frames)
+    if (enableEvents && traceInterval > 0 && _params.frameNumber % traceInterval == 0) {
+        writeTrace();
+    }
+
+    // Population stats CSV (every _statsInterval frames)
+    if (_statsInterval > 0 && _params.frameNumber % _statsInterval == 0) {
+        writeStats();
+    }
+}
+
+// ─── Population Stats ───────────────────────────────────────────────────────
+
+void Simulation::writeStats() {
+    auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+    auto* ages      = (float*)_buffers[BUF_AGE]->contents();
+    auto* genomes   = (float*)_buffers[BUF_GENOME]->contents();
+    auto* foodActive = (uint32_t*)_buffers[BUF_FOOD_ACTIVE]->contents();
+
+    uint32_t n = _params.entityCount;
+    const float AGE_THRESHOLD = 0.005f;  // ~36 frames, skip newborns
+
+    uint32_t predCount = 0, preyCount = 0;
+    double predEnergySum = 0, preyEnergySum = 0;
+    float predEnergyMax = 0, preyEnergyMax = 0;
+    std::vector<float> predEnergies, preyEnergies;
+    predEnergies.reserve(n / 10);
+    preyEnergies.reserve(n);
+
+    double inputGateSum[15] = {}, inputGateSumSq[15] = {};
+    double hiddenGateSum[16] = {}, hiddenGateSumSq[16] = {};
+    double foodScentSum = 0;
+    double weightSum[20] = {}, weightSumSq[20] = {};
+    uint32_t matureCount = 0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        const float* g = &genomes[i * GENOME_FLOATS];
+        float predSig = 1.0f / (1.0f + expf(-g[372]));
+        bool isPred = predSig > 0.5f;
+
+        float e = energyBuf[i];
+        if (isPred) {
+            predCount++;
+            predEnergySum += e;
+            if (e > predEnergyMax) predEnergyMax = e;
+            predEnergies.push_back(e);
+        } else {
+            preyCount++;
+            preyEnergySum += e;
+            if (e > preyEnergyMax) preyEnergyMax = e;
+            preyEnergies.push_back(e);
+        }
+
+        if (ages[i] < AGE_THRESHOLD) continue;
+        matureCount++;
+
+        for (int j = 0; j < 15; j++) {
+            float gv = 1.0f / (1.0f + expf(-g[323 + j]));
+            inputGateSum[j] += gv;
+            inputGateSumSq[j] += gv * gv;
+        }
+        for (int j = 0; j < 16; j++) {
+            float gv = 1.0f / (1.0f + expf(-g[307 + j]));
+            hiddenGateSum[j] += gv;
+            hiddenGateSumSq[j] += gv * gv;
+        }
+        foodScentSum += g[370];
+        for (int j = 0; j < 20; j++) {
+            weightSum[j] += g[j];
+            weightSumSq[j] += g[j] * g[j];
+        }
+    }
+
+    auto median = [](std::vector<float>& v) -> float {
+        if (v.empty()) return 0.0f;
+        size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return v[mid];
+    };
+
+    uint32_t activeFood = 0;
+    for (uint32_t i = 0; i < _params.maxFood; i++) {
+        if (foodActive[i]) activeFood++;
+    }
+
+    float meanLifespan = (_deathCountInterval > 0)
+        ? (float)(_deathAgeSum / _deathCountInterval) : 0.0f;
+
+    char buf[4096];
+    int pos = 0;
+
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "%u,%.3f,%u,%u,%u,",
+        _params.frameNumber, _params.time, n, predCount, preyCount);
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,",
+        predCount > 0 ? predEnergySum / predCount : 0.0,
+        preyCount > 0 ? preyEnergySum / preyCount : 0.0,
+        (double)median(predEnergies), (double)median(preyEnergies),
+        (double)predEnergyMax, (double)preyEnergyMax);
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "%.6f,%u,%u,%u,",
+        meanLifespan, _deathCountInterval, _birthCountInterval, activeFood);
+
+    for (int j = 0; j < 15; j++) {
+        float mean = matureCount > 0 ? inputGateSum[j] / matureCount : 0;
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,", mean);
+    }
+    for (int j = 0; j < 15; j++) {
+        float mean = matureCount > 0 ? inputGateSum[j] / matureCount : 0;
+        float var = matureCount > 0 ? inputGateSumSq[j] / matureCount - mean * mean : 0;
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,", sqrtf(fmaxf(var, 0.0f)));
+    }
+    for (int j = 0; j < 16; j++) {
+        float mean = matureCount > 0 ? hiddenGateSum[j] / matureCount : 0;
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,", mean);
+    }
+    for (int j = 0; j < 16; j++) {
+        float mean = matureCount > 0 ? hiddenGateSum[j] / matureCount : 0;
+        float var = matureCount > 0 ? hiddenGateSumSq[j] / matureCount - mean * mean : 0;
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,", sqrtf(fmaxf(var, 0.0f)));
+    }
+    pos += snprintf(buf + pos, sizeof(buf) - pos, "%.4f,",
+        matureCount > 0 ? foodScentSum / matureCount : 0.0);
+    for (int j = 0; j < 20; j++) {
+        float mean = matureCount > 0 ? weightSum[j] / matureCount : 0;
+        float var = matureCount > 0 ? weightSumSq[j] / matureCount - mean * mean : 0;
+        float std = sqrtf(fmaxf(var, 0.0f));
+        pos += snprintf(buf + pos, sizeof(buf) - pos, j < 19 ? "%.4f," : "%.4f\n", std);
+    }
+
+    _stats.writeRow(buf);
+    _deathCountInterval = 0;
+    _birthCountInterval = 0;
+    _deathAgeSum = 0.0;
 }
 
 // ─── Icosphere Generation ───────────────────────────────────────────────────

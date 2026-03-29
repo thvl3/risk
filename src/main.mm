@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <chrono>
 
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
@@ -70,7 +71,57 @@ static simd_float4x4 matmul(simd_float4x4 a, simd_float4x4 b) {
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+    // ─── Headless mode: ./run --headless 1000000 [--no-events] ──────
+    uint32_t headlessFrames = 0;
+    bool noEvents = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0 && i + 1 < argc) {
+            headlessFrames = (uint32_t)atoi(argv[i + 1]);
+        }
+        if (strcmp(argv[i], "--no-events") == 0) {
+            noEvents = true;
+        }
+    }
+
+    if (headlessFrames > 0) {
+        // Minimal Metal setup — no window, no SDL video, no ImGui
+        MTL::Device* device = MTL::CreateSystemDefaultDevice();
+        if (!device) { fprintf(stderr, "No Metal device\n"); return 1; }
+        MTL::CommandQueue* cmdQueue = device->newCommandQueue();
+
+        Simulation sim(device);
+        if (noEvents) {
+            sim.enableEvents = false;
+            fprintf(stderr, "Event logging disabled (--no-events)\n");
+        }
+        float dt = 1.0f / 60.0f;
+
+        fprintf(stderr, "Headless: running %u frames...\n", headlessFrames);
+        auto startTime = std::chrono::high_resolution_clock::now();
+        uint32_t reportInterval = std::max(1u, headlessFrames / 100);
+
+        for (uint32_t f = 0; f < headlessFrames; f++) {
+            sim.step(cmdQueue, dt);
+            if ((f + 1) % reportInterval == 0 || f == headlessFrames - 1) {
+                auto now = std::chrono::high_resolution_clock::now();
+                double elapsed = std::chrono::duration<double>(now - startTime).count();
+                double fps = (f + 1) / elapsed;
+                fprintf(stderr, "\r  [%u/%u] pop=%u  %.0f frames/sec  %.1fs elapsed",
+                        f + 1, headlessFrames, sim.entityCount(), fps, elapsed);
+            }
+        }
+
+        auto endTime = std::chrono::high_resolution_clock::now();
+        double total = std::chrono::duration<double>(endTime - startTime).count();
+        fprintf(stderr, "\nDone: %u frames in %.1fs (%.0f fps)\n",
+                headlessFrames, total, headlessFrames / total);
+
+        cmdQueue->release();
+        device->release();
+        return 0;
+    }
+
     SDL_Init(SDL_INIT_VIDEO);
 
     SDL_Window* window = SDL_CreateWindow(
@@ -129,6 +180,7 @@ int main(int, char**) {
     bool rotating = false;
     int lastMouseX = 0, lastMouseY = 0;
     bool paused = false;
+    int stepsPerFrame = 1;
     bool running = true;
 
     Uint64 lastTime = SDL_GetPerformanceCounter();
@@ -245,16 +297,32 @@ int main(int, char**) {
         ImGui::Separator();
 
         ImGui::Checkbox("Paused", &paused);
+        ImGui::SliderInt("Steps/Frame", &stepsPerFrame, 1, 50);
         if (ImGui::Button("Reset")) sim.reset();
         ImGui::Separator();
 
         ImGui::Text("Parameters");
         ImGui::SliderFloat("Energy/Food", &sim.params().energyPerFood, 0.1f, 2.0f);
-        ImGui::SliderFloat("Energy Drain", &sim.params().energyDrain, 0.001f, 0.1f);
+        ImGui::SliderFloat("Energy Drain", &sim.params().energyDrain, 0.001f, 0.2f);
         ImGui::SliderFloat("Move Cost", &sim.params().moveEnergyCost, 0.0f, 0.05f);
         ImGui::SliderFloat("Repro Threshold", &sim.params().reproThreshold, 0.5f, 3.0f);
         ImGui::SliderFloat("Mutation Rate", &sim.params().mutationRate, 0.01f, 0.5f);
+        ImGui::SliderFloat("Speciation", &sim.params().matingThreshold, 0.1f, 0.9f);
         ImGui::SliderFloat("Max Speed", &sim.params().maxSpeed, 0.5f, 10.0f);
+        ImGui::Separator();
+        ImGui::Text("Predator-Prey");
+        ImGui::SliderFloat("Pred Drain", &sim.params().predatorDrainMult, 1.0f, 10.0f);
+        ImGui::SliderFloat("Pred Speed", &sim.params().predatorSpeedMult, 0.5f, 2.0f);
+        ImGui::SliderFloat("Pred Range", &sim.params().predatorEatRange, 0.5f, 5.0f);
+        ImGui::SliderFloat("Pred Gain", &sim.params().predatorEnergyGain, 0.1f, 3.0f);
+        ImGui::Separator();
+        ImGui::Text("Terrain");
+        ImGui::SliderFloat("Terrain Scale", &sim.params().terrainScale, 1.0f, 20.0f);
+        ImGui::SliderFloat("Slope Cost", &sim.params().slopeCostMult, 0.0f, 5.0f);
+        ImGui::SliderFloat("Food Spawn", &sim.params().foodSpawnRate, 0.0f, 0.05f);
+        { int fc = (int)sim.params().foodCount;
+          if (ImGui::SliderInt("Food Count", &fc, 256, 16384))
+              sim.params().foodCount = (uint32_t)fc; }
         ImGui::Separator();
 
         ImGui::Text("Camera: dist=%.0f az=%.1f el=%.1f",
@@ -275,9 +343,11 @@ int main(int, char**) {
 
             MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
 
-            // Simulation step
+            // Simulation steps (stepsPerFrame > 1 = fast-forward)
             if (!paused) {
-                sim.step(cmdQueue, dt);
+                for (int s = 0; s < stepsPerFrame; s++) {
+                    sim.step(cmdQueue, dt);
+                }
             }
 
             // ─── 3D Camera computation ──────────────────────────────

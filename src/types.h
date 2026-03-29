@@ -6,21 +6,22 @@
 
 static const uint32_t MAX_ENTITIES     = 65536;
 static const uint32_t MAX_FOOD         = 16384;
-static const uint32_t GENOME_FLOATS    = 128;
+static const uint32_t GENOME_FLOATS    = 512;
 static const uint32_t GRID_CELLS       = 256;
 static const float    WORLD_SIZE       = 512.0f;
 static const float    CELL_SIZE        = WORLD_SIZE / (float)GRID_CELLS;
 
 // ─── Neural Network Architecture ──────────────────────────────────────────────
-// Input:  7 (nearestFood.xy, nearestMate.xy, energy, age, bias=1.0)
-// Hidden: 8 (tanh activation)
-// Output: 3 (move_dx, move_dy, mate_signal)
+// Input:  15 (foodDir.xy, foodDist, mateDir.xy, energy, age, vel.xy,
+//             wallProx.xy, density, predDir.xy, bias)
+// Hidden: 16 (tanh activation)
+// Output: 3  (move_dx, move_dy, mate_signal)
 
-static const uint32_t NN_INPUTS  = 7;
-static const uint32_t NN_HIDDEN  = 8;
+static const uint32_t NN_INPUTS  = 15;
+static const uint32_t NN_HIDDEN  = 16;
 static const uint32_t NN_OUTPUTS = 3;
 static const uint32_t NN_WEIGHTS = (NN_INPUTS * NN_HIDDEN) + NN_HIDDEN +
-                                   (NN_HIDDEN * NN_OUTPUTS) + NN_OUTPUTS; // 91
+                                   (NN_HIDDEN * NN_OUTPUTS) + NN_OUTPUTS; // 307
 
 // ─── Entity State Bitmask ─────────────────────────────────────────────────────
 
@@ -111,6 +112,16 @@ struct SimParams {
     uint32_t frameNumber;
     float    time;
     float    mutationSigma;   // Dynamic mutation sigma (0.1-0.5)
+    float    matingThreshold; // Cosine similarity threshold for speciation (0.1-0.9)
+    float    predatorDrainMult;  // Energy drain multiplier for predators (default 3.0)
+    float    predatorSpeedMult;  // Speed multiplier for predators (default 1.2)
+    float    predatorEatRange;   // Attack range for predation (default 1.5)
+    float    predatorEnergyGain; // Energy gained per kill (default 0.8)
+    float    terrainScale;       // Noise frequency for terrain (default 8.0)
+    float    slopeCostMult;      // Energy cost multiplier for traversing slopes (default 1.0)
+    float    disasterX;          // Disaster center X
+    float    disasterY;          // Disaster center Y
+    float    disasterRadius;     // Disaster radius (0 = no active disaster)
 };
 
 // ─── Render Uniforms ──────────────────────────────────────────────────────────

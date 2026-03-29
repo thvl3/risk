@@ -153,8 +153,13 @@ vertex Entity3DVOut entityVertex3D(
     uint8_t st = states[iid];
     float a = age[iid];
 
-    // Size scales with energy
-    float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
+    // Predator phenotype
+    float predatorness = 1.0 / (1.0 + exp(-genomes[iid * GENOME_FLOATS + GENOME_IS_PREDATOR]));
+    bool isPredator = predatorness > 0.5;
+
+    // Size scales with energy — predators are bigger
+    float baseSize = 1 + clamp(e, 0.0, 3.0) * 0.5;
+    if (isPredator) baseSize *= 1.4;
     if (st & STATE_ATE) baseSize *= 1.3;
 
     // Rotate around Y to face movement direction
@@ -176,8 +181,11 @@ vertex Entity3DVOut entityVertex3D(
     float3 scaledVert = rotatedVert * baseSize;
     float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
 
-    // Color from genome
+    // Color from genome — predators tinted red
     float3 color = genomeToColor(genomes, iid * GENOME_FLOATS, e, a);
+    if (isPredator) {
+        color = mix(color, float3(0.9, 0.1, 0.05), 0.7);
+    }
     if (st & STATE_REPRODUCED) {
         color = mix(color, float3(1.0, 1.0, 0.5), 0.4);
     }
@@ -310,7 +318,7 @@ vertex Food3DVOut food3DVertex(
     device const packed_float3* vertices [[buffer(25)]],
     device const uint16_t* indices      [[buffer(26)]],
     device const float2* foodPos        [[buffer(12)]],
-    device const uint8_t* foodActive    [[buffer(13)]],
+    device const uint32_t* foodActive   [[buffer(13)]],
     constant RenderUniforms& u          [[buffer(19)]])
 {
     float3 sphereVert = float3(vertices[vid]);
@@ -390,7 +398,7 @@ vertex float4 foodShadowVertex(
     device const packed_float3* vertices [[buffer(25)]],
     device const uint16_t* indices      [[buffer(26)]],
     device const float2* foodPos        [[buffer(12)]],
-    device const uint8_t* foodActive    [[buffer(13)]],
+    device const uint32_t* foodActive   [[buffer(13)]],
     constant ShadowUniforms& u          [[buffer(19)]])
 {
     float3 sphereVert = float3(vertices[vid]);
@@ -446,15 +454,25 @@ fragment float4 ground3DFragment(Ground3DVOut in [[stage_in]],
 {
     float2 pos = in.worldPos.xz;
 
+    // Terrain height influences ground color (valleys=lush, hills=brown/rocky)
+    float th = terrainHeight(pos, 8.0);
+    float thNorm = saturate(th * 0.5 + 0.5); // [0, 1]
+
     // Base grass color with multi-layer noise
     float largeNoise = fbm2(pos * 0.02);
     float detailNoise = noise2D(pos * 0.5);
     float3 grassLight = float3(0.4, 0.72, 0.22);
     float3 grassDark  = float3(0.25, 0.55, 0.15);
     float3 grassYellow = float3(0.5, 0.65, 0.2);
+    float3 hillBrown  = float3(0.45, 0.38, 0.25);
+    float3 rockGrey   = float3(0.5, 0.48, 0.42);
 
     float3 baseColor = mix(grassDark, grassLight, largeNoise);
     baseColor = mix(baseColor, grassYellow, detailNoise * 0.15);
+    // Blend toward brown/rocky on highlands
+    float hillFade = smoothstep(0.45, 0.75, thNorm);
+    baseColor = mix(baseColor, hillBrown, hillFade * 0.7);
+    baseColor = mix(baseColor, rockGrey, smoothstep(0.7, 0.95, thNorm) * 0.5);
 
     // Grass blade streaks (high frequency directional noise)
     float bladeNoise = noise2D(pos * float2(3.0, 8.0) + largeNoise * 10.0);

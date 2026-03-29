@@ -4,3 +4,4 @@ run
 imgui.ini
 *.o
 .vscode/
+logs/

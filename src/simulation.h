@@ -1,6 +1,8 @@
 #pragma once
 #include <Metal/Metal.hpp>
+#include <vector>
 #include "types.h"
+#include "sim_log.h"
 
 class Simulation {
 public:
@@ -14,6 +16,10 @@ public:
     uint32_t entityCount() const { return _params.entityCount; }
     uint32_t foodCount()   const { return _params.foodCount; }
     SimParams& params()           { return _params; }
+
+    // Trace parameters (exposed for ImGui)
+    uint32_t traceInterval  = 4;    // frames between trace writes (1=every frame)
+    bool     enableEvents   = true; // JSONL event logging + binary trace (disable for fast headless)
 
     // Post-processing parameters (exposed for ImGui)
     bool  ssaoEnabled       = true;
@@ -53,12 +59,19 @@ private:
 
     // ═══ STREAM COMPACTION PIPELINES ═══
     MTL::ComputePipelineState* _compactPredicatePipeline;
+    MTL::ComputePipelineState* _prefixSumBlocksPipeline;
+    MTL::ComputePipelineState* _prefixSumBlockTotalsPipeline;
+    MTL::ComputePipelineState* _prefixSumPropagatePipeline;
+    MTL::ComputePipelineState* _compactReductionPipeline;
+    MTL::ComputePipelineState* _compactReductionFinalPipeline;
+    MTL::ComputePipelineState* _patchSimParamsPipeline;
     MTL::ComputePipelineState* _compactScatterSmallPipeline;
     MTL::ComputePipelineState* _compactCopyBackSmallPipeline;
     MTL::ComputePipelineState* _compactScatterGenomePipeline;
     MTL::ComputePipelineState* _compactCopyBackGenomePipeline;
 
     // ═══ EVOLUTION PIPELINES ═══
+    MTL::ComputePipelineState* _asexualBudPipeline;
     MTL::ComputePipelineState* _crossoverPipeline;
     MTL::ComputePipelineState* _mutationPipeline;
 
@@ -114,7 +127,46 @@ private:
     MTL::RenderPipelineState* _treePipeline;
     MTL::RenderPipelineState* _treeShadowPipeline;
 
+    // Scent system (double-buffered textures per layer)
+    MTL::Texture* _trailA;       // entity trails (textures 1/2)
+    MTL::Texture* _trailB;
+    MTL::Texture* _foodScentA;   // food scent (textures 3/4)
+    MTL::Texture* _foodScentB;
+    bool _pheromoneFlip;
+    MTL::ComputePipelineState* _pheromoneDepositPipeline;
+    MTL::ComputePipelineState* _foodScentDepositPipeline;
+    MTL::ComputePipelineState* _trailDiffusePipeline;
+    MTL::ComputePipelineState* _foodScentDiffusePipeline;
+    MTL::Texture* _alarmScentA;  // alarm pheromone (textures 5/6)
+    MTL::Texture* _alarmScentB;
+    MTL::ComputePipelineState* _alarmScentDepositPipeline;
+    MTL::ComputePipelineState* _alarmScentDiffusePipeline;
+    MTL::Texture* _cacheA;       // energy cache (textures 7/8)
+    MTL::Texture* _cacheB;
+    MTL::ComputePipelineState* _cacheInteractPipeline;
+    MTL::ComputePipelineState* _cacheDiffusePipeline;
+
     SimParams _params;
+
+    // Entity lifecycle logging
+    SimLogger _logger;
+    TraceWriter _trace;
+    StatsWriter _stats;
+    std::vector<uint32_t> _entityIds;
+    std::vector<TraceEntityRecord> _traceRecords;  // pre-allocated scratch
+    uint32_t _nextEntityId;
+
+    // Population stats accumulators (reset each stats interval)
+    uint32_t _statsInterval = 50;
+    uint32_t _deathCountInterval = 0;
+    uint32_t _birthCountInterval = 0;
+    double   _deathAgeSum = 0.0;
+
+    void logDeaths();
+    void logBirths(uint32_t preEvoCount);
+    void logSnapshot();
+    void writeTrace();
+    void writeStats();
 
     void allocateBuffers();
     void createPipelines(MTL::Library* library);
@@ -130,6 +182,7 @@ private:
     void dispatchSpatialHash(MTL::ComputeCommandEncoder* enc);
     void dispatchNeuralNet(MTL::ComputeCommandEncoder* enc);
     void dispatchPhysics(MTL::ComputeCommandEncoder* enc);
-    void dispatchCompaction(MTL::CommandQueue* cmdQueue);
+    void dispatchGPUCompaction(MTL::CommandBuffer* cmdBuf);
+    void dispatchCompactionCPU(MTL::CommandQueue* cmdQueue);
     void dispatchEvolution(MTL::ComputeCommandEncoder* enc);
 };
