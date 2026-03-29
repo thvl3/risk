@@ -66,6 +66,10 @@ static size_t bufferSize(BufferIndex idx) {
         case BUF_RNG_STATE:         return MAX_ENTITIES * sizeof(uint32_t);
         case BUF_NEAREST_FOOD_IDX:  return MAX_ENTITIES * sizeof(uint32_t);
         case BUF_NEAREST_MATE_IDX:  return MAX_ENTITIES * sizeof(uint32_t);
+        case BUF_FOOD_HASH_KEYS:    return MAX_FOOD * sizeof(uint32_t);
+        case BUF_FOOD_HASH_VALUES:  return MAX_FOOD * sizeof(uint32_t);
+        case BUF_FOOD_CELL_START:   return GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
+        case BUF_FOOD_CELL_END:     return GRID_CELLS * GRID_CELLS * sizeof(uint32_t);
         default: return 0;
     }
 }
@@ -94,6 +98,7 @@ Simulation::Simulation(MTL::Device* device) : _device(device) {
     _params.foodSpawnRate  = 0.01f;
     _params.frameNumber    = 0;
     _params.time           = 0.0f;
+    _params.mutationSigma  = 0.3f;
 
     allocateBuffers();
 
@@ -176,6 +181,10 @@ void Simulation::createPipelines(MTL::Library* lib) {
     _findCellRangesPipeline  = makeComputePipeline(_device, lib, "findCellRanges");
     _findNeighborsPipeline   = makeComputePipeline(_device, lib, "findNearestNeighbors");
     _bitonicSortPipeline     = makeComputePipeline(_device, lib, "bitonicSortStep");
+    _buildFoodHashPipeline      = makeComputePipeline(_device, lib, "buildFoodHash");
+    _clearFoodCellsPipeline     = makeComputePipeline(_device, lib, "clearFoodCells");
+    _findFoodCellRangesPipeline = makeComputePipeline(_device, lib, "findFoodCellRanges");
+    _bitonicSortFoodPipeline    = makeComputePipeline(_device, lib, "bitonicSortFoodStep");
     _neuralNetPipeline       = makeComputePipeline(_device, lib, "neuralNetForward");
     _physicsPipeline         = makeComputePipeline(_device, lib, "integratePhysics");
     _spawnFoodPipeline       = makeComputePipeline(_device, lib, "spawnFood");
@@ -328,6 +337,64 @@ static MTL::Size threadgroups(uint32_t count, uint32_t threadsPerGroup) {
 
 static const uint32_t THREADS_PER_GROUP = 256;
 
+// ═══ FOOD SPATIAL HASH DISPATCH ═════════════════════════════════════════════
+
+void Simulation::dispatchFoodSpatialHash(MTL::ComputeCommandEncoder* enc) {
+    if (!_buildFoodHashPipeline) return;
+
+    // 1. Build food hash
+    enc->setComputePipelineState(_buildFoodHashPipeline);
+    enc->setBuffer(_buffers[BUF_FOOD_POS],         0, 12);
+    enc->setBuffer(_buffers[BUF_FOOD_ACTIVE],      0, 13);
+    enc->setBuffer(_buffers[BUF_FOOD_HASH_KEYS],   0, 25);
+    enc->setBuffer(_buffers[BUF_FOOD_HASH_VALUES], 0, 26);
+    enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, 19);
+    enc->dispatchThreadgroups(threadgroups(_params.foodCount, THREADS_PER_GROUP),
+                              MTL::Size(THREADS_PER_GROUP, 1, 1));
+
+    // 2. Bitonic sort food hash
+    if (_bitonicSortFoodPipeline) {
+        uint32_t n = _params.foodCount;
+        uint32_t sortN = 1;
+        while (sortN < n) sortN <<= 1;
+
+        enc->setComputePipelineState(_bitonicSortFoodPipeline);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_KEYS],   0, 25);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_VALUES], 0, 26);
+
+        for (uint32_t blockSize = 2; blockSize <= sortN; blockSize <<= 1) {
+            for (uint32_t subBlockSize = blockSize >> 1; subBlockSize >= 1; subBlockSize >>= 1) {
+                enc->setBytes(&blockSize,    sizeof(uint32_t), 20);
+                enc->setBytes(&subBlockSize, sizeof(uint32_t), 21);
+                enc->setBytes(&n,            sizeof(uint32_t), 22);
+                enc->dispatchThreadgroups(threadgroups(sortN, THREADS_PER_GROUP),
+                                          MTL::Size(THREADS_PER_GROUP, 1, 1));
+            }
+        }
+    }
+
+    // 3. Clear food cell ranges
+    if (_clearFoodCellsPipeline) {
+        uint32_t totalCells = GRID_CELLS * GRID_CELLS;
+        enc->setComputePipelineState(_clearFoodCellsPipeline);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_START], 0, 27);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_END],   0, 28);
+        enc->dispatchThreadgroups(threadgroups(totalCells, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
+
+    // 4. Find food cell ranges
+    if (_findFoodCellRangesPipeline) {
+        enc->setComputePipelineState(_findFoodCellRangesPipeline);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_KEYS],  0, 25);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_START],  0, 27);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_END],    0, 28);
+        enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, 19);
+        enc->dispatchThreadgroups(threadgroups(_params.foodCount, THREADS_PER_GROUP),
+                                  MTL::Size(THREADS_PER_GROUP, 1, 1));
+    }
+}
+
 // ═══ SPATIAL HASH DISPATCH ══════════════════════════════════════════════════
 
 void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
@@ -400,6 +467,10 @@ void Simulation::dispatchSpatialHash(MTL::ComputeCommandEncoder* enc) {
         enc->setBuffer(_buffers[BUF_NEAREST_MATE],     0, BUF_NEAREST_MATE);
         enc->setBuffer(_buffers[BUF_NEAREST_FOOD_IDX], 0, BUF_NEAREST_FOOD_IDX);
         enc->setBuffer(_buffers[BUF_NEAREST_MATE_IDX], 0, BUF_NEAREST_MATE_IDX);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_KEYS],   0, 25);
+        enc->setBuffer(_buffers[BUF_FOOD_HASH_VALUES], 0, 26);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_START],  0, 27);
+        enc->setBuffer(_buffers[BUF_FOOD_CELL_END],    0, 28);
         enc->setBuffer(_buffers[BUF_SIM_PARAMS],       0, BUF_SIM_PARAMS);
         enc->dispatchThreadgroups(threadgroups(_params.entityCount, THREADS_PER_GROUP),
                                   MTL::Size(THREADS_PER_GROUP, 1, 1));
@@ -607,10 +678,15 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
     // Upload SimParams to GPU
     memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
 
-    // Stages 1-3: Spatial Hash, Neural Net, Physics (single command buffer)
+    // Stages 1-3: Food Hash, Spatial Hash, Neural Net, Physics (single command buffer)
     {
         MTL::CommandBuffer* cmdBuf = cmdQueue->commandBuffer();
 
+        {
+            MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
+            dispatchFoodSpatialHash(enc);
+            enc->endEncoding();
+        }
         {
             MTL::ComputeCommandEncoder* enc = cmdBuf->computeCommandEncoder();
             dispatchSpatialHash(enc);
@@ -634,6 +710,27 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
     // Stage 4: Stream Compaction (needs CPU prefix sum between GPU passes)
     dispatchCompaction(cmdQueue);
 
+    // Dynamic mutation rate (after compaction, before evolution)
+    {
+        auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+        float meanE = 0.0f;
+        for (uint32_t i = 0; i < _params.entityCount; i++) {
+            meanE += energyBuf[i];
+        }
+        if (_params.entityCount > 0) {
+            meanE /= (float)_params.entityCount;
+            float varE = 0.0f;
+            for (uint32_t i = 0; i < _params.entityCount; i++) {
+                float diff = energyBuf[i] - meanE;
+                varE += diff * diff;
+            }
+            varE /= (float)_params.entityCount;
+            _params.mutationSigma = 0.1f + 0.4f * expf(-varE * 2.0f);
+        } else {
+            _params.mutationSigma = 0.3f;
+        }
+    }
+
     // Stage 5: Evolution (new command buffer after compaction)
     {
         memcpy(_buffers[BUF_SIM_PARAMS]->contents(), &_params, sizeof(SimParams));
@@ -643,6 +740,44 @@ void Simulation::step(MTL::CommandQueue* cmdQueue, float dt) {
         enc->endEncoding();
         cmdBuf->commit();
         cmdBuf->waitUntilCompleted();
+    }
+
+    // Entity count GPU sync — read birth count after evolution
+    {
+        uint32_t births = *(uint32_t*)_buffers[BUF_BIRTH_COUNT]->contents();
+        _params.entityCount = std::min(_params.entityCount + births, (uint32_t)MAX_ENTITIES);
+    }
+
+    // Population floor — respawn entities if population drops too low
+    if (_params.entityCount < 100) {
+        std::mt19937 rng(_params.frameNumber);
+        std::uniform_real_distribution<float> posDist(-WORLD_SIZE * 0.4f, WORLD_SIZE * 0.4f);
+        std::normal_distribution<float> genomeDist(0.0f, 0.5f);
+        std::uniform_int_distribution<uint32_t> seedDist(1, 0xFFFFFFFF);
+
+        auto* positions = (simd_float2*)_buffers[BUF_POSITION]->contents();
+        auto* velocities = (simd_float2*)_buffers[BUF_VELOCITY]->contents();
+        auto* energyBuf = (float*)_buffers[BUF_ENERGY]->contents();
+        auto* genomes = (float*)_buffers[BUF_GENOME]->contents();
+        auto* states = (uint8_t*)_buffers[BUF_STATE]->contents();
+        auto* ages = (float*)_buffers[BUF_AGE]->contents();
+        auto* rngStates = (uint32_t*)_buffers[BUF_RNG_STATE]->contents();
+
+        uint32_t toSpawn = 100 - _params.entityCount;
+        for (uint32_t i = 0; i < toSpawn; i++) {
+            uint32_t idx = _params.entityCount + i;
+            if (idx >= MAX_ENTITIES) break;
+            positions[idx] = simd_make_float2(posDist(rng), posDist(rng));
+            velocities[idx] = simd_make_float2(0.0f, 0.0f);
+            energyBuf[idx] = 1.0f;
+            states[idx] = STATE_ALIVE;
+            ages[idx] = 0.0f;
+            rngStates[idx] = seedDist(rng);
+            for (uint32_t j = 0; j < GENOME_FLOATS; j++) {
+                genomes[idx * GENOME_FLOATS + j] = genomeDist(rng);
+            }
+        }
+        _params.entityCount = std::min(_params.entityCount + toSpawn, (uint32_t)MAX_ENTITIES);
     }
 }
 

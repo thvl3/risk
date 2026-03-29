@@ -77,7 +77,13 @@ enum BufferIndex : uint32_t {
     BUF_NEAREST_FOOD_IDX  = 23,  // uint32_t[MAX_ENTITIES]
     BUF_NEAREST_MATE_IDX  = 24,  // uint32_t[MAX_ENTITIES]
 
-    BUF_COUNT             = 25
+    // Food spatial hash
+    BUF_FOOD_HASH_KEYS    = 25,  // uint32_t[MAX_FOOD]
+    BUF_FOOD_HASH_VALUES  = 26,  // uint32_t[MAX_FOOD]
+    BUF_FOOD_CELL_START   = 27,  // uint32_t[GRID_CELLS * GRID_CELLS]
+    BUF_FOOD_CELL_END     = 28,  // uint32_t[GRID_CELLS * GRID_CELLS]
+
+    BUF_COUNT             = 29
 };
 
 // ─── Simulation Parameters (CPU → GPU) ────────────────────────────────────────
@@ -101,6 +107,7 @@ struct SimParams {
     float    foodSpawnRate;
     uint32_t frameNumber;
     float    time;
+    float    mutationSigma;   // Dynamic mutation sigma (0.1-0.5)
 };
 
 // ─── Render Uniforms ──────────────────────────────────────────────────────────
