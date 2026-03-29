@@ -157,51 +157,10 @@ vertex Entity3DVOut entityVertex3D(
     float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
     if (st & STATE_ATE) baseSize *= 1.3;
 
-    // SLIME DEFORMATION: squash Y, widen base
-    float3 slimeVert = sphereVert;
-    // Squash vertical (dome shape)
-    slimeVert.y *= 0.75;
-    // Slightly widen base for stability look
-    float widening = 1.0 + 0.15 * smoothstep(0.1, -0.3, sphereVert.y);
-    slimeVert.x *= widening;
-    slimeVert.z *= widening;
-
-    // Subtle bounce animation
-    float bounce = sin(u.time * 3.0 + float(iid) * 0.7) * 0.03;
-    slimeVert.y *= (1.0 + bounce);
-    slimeVert.x *= (1.0 - bounce * 0.2);
-    slimeVert.z *= (1.0 - bounce * 0.2);
-
-    // Organic displacement
-    float disp = fract(sin(dot(normal, float3(12.9898, 78.233, 45.164))) * 43758.5453) * 0.03;
-    float3 deformedVert = slimeVert * (1.0 + disp);
-
-    // Recompute normal from deformed shape
-    float3 deformedNormal = normalize(float3(
-        normal.x / widening,
-        normal.y / 0.75,
-        normal.z / widening
-    ));
-
-    // Rotate around Y by velocity heading
-    float heading = atan2(vel.y, vel.x);
-    float cosH = cos(heading);
-    float sinH = sin(heading);
-    float3 rotatedVert = float3(
-        deformedVert.x * cosH + deformedVert.z * sinH,
-        deformedVert.y,
-        -deformedVert.x * sinH + deformedVert.z * cosH
-    );
-    float3 rotatedNormal = float3(
-        deformedNormal.x * cosH + deformedNormal.z * sinH,
-        deformedNormal.y,
-        -deformedNormal.x * sinH + deformedNormal.z * cosH
-    );
-
-    float3 scaledVert = rotatedVert * baseSize;
-    // Slime sits on ground: center at half-height
-    float slimeHeight = baseSize * 0.75;
-    float3 worldPos = float3(simPos.x, slimeHeight * 0.5, simPos.y) + scaledVert;
+    // Simple sphere — scale and place on ground
+    float3 scaledVert = sphereVert * baseSize;
+    float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
+    float3 rotatedNormal = normal;
 
     // Color from genome
     float3 color = genomeToColor(genomes, iid * GENOME_FLOATS, e, a);
@@ -306,25 +265,9 @@ vertex float4 entityShadowVertex(
     float baseSize = 1.0 + clamp(e, 0.0, 3.0) * 0.5;
     if (st & STATE_ATE) baseSize *= 1.3;
 
-    // Slime deformation (same as scene shader, minus bounce)
-    float3 slimeVert = sphereVert;
-    slimeVert.y *= 0.75;
-    float widening = 1.0 + 0.15 * smoothstep(0.1, -0.3, sphereVert.y);
-    slimeVert.x *= widening;
-    slimeVert.z *= widening;
-
-    float heading = atan2(vel.y, vel.x);
-    float cosH = cos(heading);
-    float sinH = sin(heading);
-    float3 rotatedVert = float3(
-        slimeVert.x * cosH + slimeVert.z * sinH,
-        slimeVert.y,
-        -slimeVert.x * sinH + slimeVert.z * cosH
-    );
-    float3 scaledVert = rotatedVert * baseSize;
-
-    float slimeHeight = baseSize * 0.75;
-    float3 worldPos = float3(simPos.x, slimeHeight * 0.5, simPos.y) + scaledVert;
+    // Simple sphere
+    float3 scaledVert = sphereVert * baseSize;
+    float3 worldPos = float3(simPos.x, baseSize * 0.5, simPos.y) + scaledVert;
 
     return u.lightVP * float4(worldPos, 1.0);
 }
