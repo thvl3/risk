@@ -97,6 +97,23 @@ private:
     MTL::Buffer* _icosphereIB;  // uint16_t[240]
     uint32_t     _icosphereIndexCount;
 
+    // Cliff mesh
+    MTL::Buffer* _cliffVB;
+    MTL::Buffer* _cliffIB;
+    uint32_t     _cliffIndexCount;
+    MTL::RenderPipelineState* _cliffPipeline;
+    MTL::RenderPipelineState* _cliffShadowPipeline;
+
+    // Tree mesh + instances
+    MTL::Buffer* _treeMeshVB;
+    MTL::Buffer* _treeMeshIB;
+    uint32_t     _treeIndexCount;
+    MTL::Buffer* _treePositions;
+    MTL::Buffer* _treeVariation;
+    uint32_t     _treeCount;
+    MTL::RenderPipelineState* _treePipeline;
+    MTL::RenderPipelineState* _treeShadowPipeline;
+
     SimParams _params;
 
     void allocateBuffers();
@@ -104,6 +121,8 @@ private:
     void seedInitialState();
     void generateIcosphere();
     void generateSSAOKernel();
+    void generateCliffMesh();
+    void generateTrees();
     void ensureTextures(int w, int h);
 
     // Pipeline stage dispatches

@@ -114,6 +114,9 @@ int main(int, char**) {
 
     // Create simulation
     Simulation sim(device);
+    sim.ssaoIntensity = 1.0f;
+    sim.vignetteStrength = 0.4f;
+    sim.bloomStrength = 0.2f;
 
     // 3D Camera state
     float camTargetX = 0.0f, camTargetZ = 0.0f;

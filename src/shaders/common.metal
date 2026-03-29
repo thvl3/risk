@@ -112,3 +112,59 @@ inline uint32_t hashPosition(float2 pos, float cellSize, uint32_t gridCells) {
     cell = clamp(cell, int2(0), int2(gridCells - 1));
     return uint32_t(cell.y) * gridCells + uint32_t(cell.x);
 }
+
+// ─── Procedural Noise ───────────────────────────────────────────────────────
+
+float hash31(float3 p) {
+    p = fract(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float hash21(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float noise3D(float3 p) {
+    float3 i = floor(p);
+    float3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash31(i + float3(0,0,0)), hash31(i + float3(1,0,0)), f.x),
+                   mix(hash31(i + float3(0,1,0)), hash31(i + float3(1,1,0)), f.x), f.y),
+               mix(mix(hash31(i + float3(0,0,1)), hash31(i + float3(1,0,1)), f.x),
+                   mix(hash31(i + float3(0,1,1)), hash31(i + float3(1,1,1)), f.x), f.y),
+               f.z);
+}
+
+float noise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1, 0));
+    float c = hash21(i + float2(0, 1));
+    float d = hash21(i + float2(1, 1));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2(float2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) {
+        v += noise2D(p) * a;
+        p *= 2.0;
+        a *= 0.5;
+    }
+    return v;
+}
+
+float fbm3(float3 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 3; i++) {
+        v += noise3D(p) * a;
+        p *= 2.0;
+        a *= 0.5;
+    }
+    return v;
+}

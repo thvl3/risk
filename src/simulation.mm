@@ -92,7 +92,12 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
     _ssaoTexture(nullptr), _ssaoBlurTexture(nullptr),
     _bloomTexA(nullptr), _bloomTexB(nullptr),
     _ssaoKernelBuf(nullptr),
-    _icosphereVB(nullptr), _icosphereIB(nullptr), _icosphereIndexCount(0)
+    _icosphereVB(nullptr), _icosphereIB(nullptr), _icosphereIndexCount(0),
+    _cliffVB(nullptr), _cliffIB(nullptr), _cliffIndexCount(0),
+    _cliffPipeline(nullptr), _cliffShadowPipeline(nullptr),
+    _treeMeshVB(nullptr), _treeMeshIB(nullptr), _treeIndexCount(0),
+    _treePositions(nullptr), _treeVariation(nullptr), _treeCount(0),
+    _treePipeline(nullptr), _treeShadowPipeline(nullptr)
 {
     memset(_buffers, 0, sizeof(_buffers));
 
@@ -119,6 +124,8 @@ Simulation::Simulation(MTL::Device* device) : _device(device),
 
     allocateBuffers();
     generateIcosphere();
+    generateCliffMesh();
+    generateTrees();
     generateSSAOKernel();
 
     // Compile shaders: read and concatenate all .metal files
@@ -198,6 +205,16 @@ Simulation::~Simulation() {
     if (_bloomExtractPipeline) _bloomExtractPipeline->release();
     if (_bloomBlurPipeline) _bloomBlurPipeline->release();
     if (_compositePipeline) _compositePipeline->release();
+    if (_cliffVB) _cliffVB->release();
+    if (_cliffIB) _cliffIB->release();
+    if (_cliffPipeline) _cliffPipeline->release();
+    if (_cliffShadowPipeline) _cliffShadowPipeline->release();
+    if (_treeMeshVB) _treeMeshVB->release();
+    if (_treeMeshIB) _treeMeshIB->release();
+    if (_treePositions) _treePositions->release();
+    if (_treeVariation) _treeVariation->release();
+    if (_treePipeline) _treePipeline->release();
+    if (_treeShadowPipeline) _treeShadowPipeline->release();
 }
 
 // ─── Buffer Allocation ──────────────────────────────────────────────────────
@@ -365,6 +382,55 @@ void Simulation::createPipelines(MTL::Library* lib) {
         NS::Error* err = nullptr;
         _compositePipeline = _device->newRenderPipelineState(desc, &err);
         if (!_compositePipeline) fprintf(stderr, "composite pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+
+    // Cliff pipeline (HDR + Depth)
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("cliffVertex"));
+        desc->setFragmentFunction(makeFn("cliffFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        NS::Error* err = nullptr;
+        _cliffPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_cliffPipeline) fprintf(stderr, "cliff pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+    // Cliff shadow pipeline
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("cliffShadowVertex"));
+        desc->setFragmentFunction(nullptr);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        desc->setRasterizationEnabled(true);
+        NS::Error* err = nullptr;
+        _cliffShadowPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_cliffShadowPipeline) fprintf(stderr, "cliff shadow pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+    // Tree pipeline
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("treeVertex"));
+        desc->setFragmentFunction(makeFn("treeFragment"));
+        desc->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA16Float);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        NS::Error* err = nullptr;
+        _treePipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_treePipeline) fprintf(stderr, "tree pipeline failed: %s\n", err->localizedDescription()->utf8String());
+        desc->release();
+    }
+    // Tree shadow pipeline
+    {
+        MTL::RenderPipelineDescriptor* desc = MTL::RenderPipelineDescriptor::alloc()->init();
+        desc->setVertexFunction(makeFn("treeShadowVertex"));
+        desc->setFragmentFunction(nullptr);
+        desc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+        desc->setRasterizationEnabled(true);
+        NS::Error* err = nullptr;
+        _treeShadowPipeline = _device->newRenderPipelineState(desc, &err);
+        if (!_treeShadowPipeline) fprintf(stderr, "tree shadow pipeline failed: %s\n", err->localizedDescription()->utf8String());
         desc->release();
     }
 
@@ -957,6 +1023,154 @@ void Simulation::generateIcosphere() {
     fprintf(stderr, "Icosphere: %zu vertices, %u indices\n", verts.size(), _icosphereIndexCount);
 }
 
+// ─── Cliff Mesh Generation ──────────────────────────────────────────────────
+
+void Simulation::generateCliffMesh() {
+    struct CliffVert { float pos[3]; float norm[3]; };
+    std::vector<CliffVert> verts;
+    std::vector<uint16_t> indices;
+
+    float hw = WORLD_SIZE * 0.5f;
+    int segs = 64;
+
+    // Helper to add one wall side
+    auto addWall = [&](simd_float3 start, simd_float3 end, simd_float3 outwardNormal) {
+        for (int i = 0; i <= segs; i++) {
+            float t = (float)i / (float)segs;
+            simd_float3 p = start + (end - start) * t;
+
+            // Noise for jagged cliff top
+            float topNoise = sinf(t * 15.0f + p.x * 0.1f) * 1.5f + cosf(t * 23.0f + p.z * 0.15f) * 1.0f;
+            float topY = 10.0f + topNoise;
+            float botY = -8.0f;
+
+            uint16_t base = (uint16_t)verts.size();
+            verts.push_back({{p.x, botY, p.z}, {outwardNormal.x, outwardNormal.y, outwardNormal.z}});
+            verts.push_back({{p.x, topY, p.z}, {outwardNormal.x, outwardNormal.y, outwardNormal.z}});
+
+            if (i < segs) {
+                uint16_t bl = base;
+                uint16_t tl = base + 1;
+                uint16_t br = base + 2;
+                uint16_t tr = base + 3;
+                indices.insert(indices.end(), {bl, br, tl, tl, br, tr});
+            }
+        }
+    };
+
+    // Four sides
+    addWall(simd_make_float3(-hw, 0, -hw), simd_make_float3( hw, 0, -hw), simd_make_float3(0, 0, -1)); // front
+    addWall(simd_make_float3( hw, 0, -hw), simd_make_float3( hw, 0,  hw), simd_make_float3(1, 0, 0));  // right
+    addWall(simd_make_float3( hw, 0,  hw), simd_make_float3(-hw, 0,  hw), simd_make_float3(0, 0, 1));  // back
+    addWall(simd_make_float3(-hw, 0,  hw), simd_make_float3(-hw, 0, -hw), simd_make_float3(-1, 0, 0)); // left
+
+    _cliffIndexCount = (uint32_t)indices.size();
+    _cliffVB = _device->newBuffer(verts.data(), verts.size() * sizeof(CliffVert), MTL::ResourceStorageModeShared);
+    _cliffIB = _device->newBuffer(indices.data(), indices.size() * sizeof(uint16_t), MTL::ResourceStorageModeShared);
+
+    fprintf(stderr, "Cliff: %zu vertices, %u indices\n", verts.size(), _cliffIndexCount);
+}
+
+// ─── Tree Generation ────────────────────────────────────────────────────────
+
+void Simulation::generateTrees() {
+    struct TreeVert { float pos[3]; float norm[3]; };
+    std::vector<TreeVert> verts;
+    std::vector<uint16_t> indices;
+
+    // Trunk: 6-sided prism, height 6, radius 0.4
+    int sides = 6;
+    float trunkR = 0.4f;
+    float trunkH = 6.0f;
+    for (int i = 0; i < sides; i++) {
+        float a0 = (float)i / sides * 2.0f * M_PI;
+        float a1 = (float)(i + 1) / sides * 2.0f * M_PI;
+        float nx = (cosf(a0) + cosf(a1)) * 0.5f;
+        float nz = (sinf(a0) + sinf(a1)) * 0.5f;
+        float nl = sqrtf(nx*nx + nz*nz);
+        nx /= nl; nz /= nl;
+
+        uint16_t base = (uint16_t)verts.size();
+        verts.push_back({{cosf(a0)*trunkR, 0, sinf(a0)*trunkR}, {nx, 0, nz}});
+        verts.push_back({{cosf(a0)*trunkR, trunkH, sinf(a0)*trunkR}, {nx, 0, nz}});
+        verts.push_back({{cosf(a1)*trunkR, 0, sinf(a1)*trunkR}, {nx, 0, nz}});
+        verts.push_back({{cosf(a1)*trunkR, trunkH, sinf(a1)*trunkR}, {nx, 0, nz}});
+        indices.insert(indices.end(), {base, (uint16_t)(base+2), (uint16_t)(base+1),
+                                       (uint16_t)(base+1), (uint16_t)(base+2), (uint16_t)(base+3)});
+    }
+
+    // Foliage: use icosphere vertices, deformed (flattened, widened, offset up)
+    auto* icoVerts = (const float*)_icosphereVB->contents();
+    auto* icoIdx = (const uint16_t*)_icosphereIB->contents();
+    uint16_t foliageBase = (uint16_t)verts.size();
+
+    int icoVertCount = 42;
+    float foliageY = 8.0f;
+    float foliageScaleXZ = 3.0f;
+    float foliageScaleY = 2.0f;
+
+    for (int i = 0; i < icoVertCount; i++) {
+        float x = icoVerts[i*3 + 0];
+        float y = icoVerts[i*3 + 1];
+        float z = icoVerts[i*3 + 2];
+        // Normal is just the sphere normal
+        float nx = x, ny = y, nz = z;
+        // Deform
+        x *= foliageScaleXZ;
+        y = y * foliageScaleY + foliageY;
+        z *= foliageScaleXZ;
+        verts.push_back({{x, y, z}, {nx, ny, nz}});
+    }
+
+    for (uint32_t i = 0; i < _icosphereIndexCount; i++) {
+        indices.push_back(foliageBase + icoIdx[i]);
+    }
+
+    _treeIndexCount = (uint32_t)indices.size();
+    _treeMeshVB = _device->newBuffer(verts.data(), verts.size() * sizeof(TreeVert), MTL::ResourceStorageModeShared);
+    _treeMeshIB = _device->newBuffer(indices.data(), indices.size() * sizeof(uint16_t), MTL::ResourceStorageModeShared);
+
+    // Place trees
+    _treeCount = 200;
+    float hw = WORLD_SIZE * 0.5f;
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> posDist(-hw * 0.9f, hw * 0.9f);
+    std::uniform_real_distribution<float> varDist(0.0f, 1.0f);
+
+    std::vector<simd_float2> positions;
+    std::vector<float> variations;
+
+    // River distance function (must match shader)
+    auto riverDist = [](float x, float z) -> float {
+        float r1x = 60.0f * sinf(z * 0.012f + 1.0f) + 30.0f * sinf(z * 0.025f + 3.0f);
+        float d1 = fabsf(x - r1x);
+        float r2z = -40.0f * sinf(x * 0.015f + 2.0f) + 50.0f * cosf(x * 0.008f);
+        float d2 = fabsf(z - r2z);
+        return fminf(d1, d2);
+    };
+
+    for (uint32_t i = 0; i < _treeCount; ) {
+        float x = posDist(rng);
+        float z = posDist(rng);
+
+        // Skip if too close to center (entity spawn area)
+        if (fabsf(x) < 40.0f && fabsf(z) < 40.0f) continue;
+        // Skip if on river
+        if (riverDist(x, z) < 12.0f) continue;
+        // Skip if too close to edge
+        if (fabsf(x) > hw - 15.0f || fabsf(z) > hw - 15.0f) continue;
+
+        positions.push_back(simd_make_float2(x, z));
+        variations.push_back(varDist(rng));
+        i++;
+    }
+
+    _treePositions = _device->newBuffer(positions.data(), positions.size() * sizeof(simd_float2), MTL::ResourceStorageModeShared);
+    _treeVariation = _device->newBuffer(variations.data(), variations.size() * sizeof(float), MTL::ResourceStorageModeShared);
+
+    fprintf(stderr, "Trees: %u placed, mesh %zu verts %u indices\n", _treeCount, verts.size(), _treeIndexCount);
+}
+
 // ─── SSAO Kernel Generation ─────────────────────────────────────────────────
 
 void Simulation::generateSSAOKernel() {
@@ -1054,6 +1268,29 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
         shadowU.lightVP = uniforms.lightVP;
         shadowU.worldSize = uniforms.worldSize;
 
+        // Cliff shadows
+        if (_cliffShadowPipeline && _cliffVB) {
+            shadowEnc->setRenderPipelineState(_cliffShadowPipeline);
+            shadowEnc->setVertexBuffer(_cliffVB, 0, 25);
+            shadowEnc->setVertexBuffer(_cliffIB, 0, 26);
+            shadowEnc->setVertexBytes(&shadowU, sizeof(ShadowUniforms), 19);
+            shadowEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _cliffIndexCount, MTL::IndexTypeUInt16, _cliffIB, 0);
+        }
+
+        // Tree shadows
+        if (_treeShadowPipeline && _treeMeshVB && _treeCount > 0) {
+            shadowEnc->setRenderPipelineState(_treeShadowPipeline);
+            shadowEnc->setVertexBuffer(_treeMeshVB, 0, 25);
+            shadowEnc->setVertexBuffer(_treeMeshIB, 0, 26);
+            shadowEnc->setVertexBuffer(_treePositions, 0, 0);
+            shadowEnc->setVertexBuffer(_treeVariation, 0, 1);
+            shadowEnc->setVertexBytes(&shadowU, sizeof(ShadowUniforms), 19);
+            shadowEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _treeIndexCount, MTL::IndexTypeUInt16, _treeMeshIB, 0,
+                _treeCount);
+        }
+
         // Draw entities into shadow map
         if (_entityShadowPipeline) {
             shadowEnc->setRenderPipelineState(_entityShadowPipeline);
@@ -1109,6 +1346,33 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
             sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
             sceneEnc->setFragmentTexture(_shadowMapTex, 0);
             sceneEnc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)6);
+        }
+
+        // Cliffs
+        if (_cliffPipeline && _cliffVB) {
+            sceneEnc->setRenderPipelineState(_cliffPipeline);
+            sceneEnc->setVertexBuffer(_cliffVB, 0, 25);
+            sceneEnc->setVertexBuffer(_cliffIB, 0, 26);
+            sceneEnc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentTexture(_shadowMapTex, 0);
+            sceneEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _cliffIndexCount, MTL::IndexTypeUInt16, _cliffIB, 0);
+        }
+
+        // Trees
+        if (_treePipeline && _treeMeshVB && _treeCount > 0) {
+            sceneEnc->setRenderPipelineState(_treePipeline);
+            sceneEnc->setVertexBuffer(_treeMeshVB, 0, 25);
+            sceneEnc->setVertexBuffer(_treeMeshIB, 0, 26);
+            sceneEnc->setVertexBuffer(_treePositions, 0, 0);
+            sceneEnc->setVertexBuffer(_treeVariation, 0, 1);
+            sceneEnc->setVertexBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 19);
+            sceneEnc->setFragmentTexture(_shadowMapTex, 0);
+            sceneEnc->drawIndexedPrimitives(MTL::PrimitiveTypeTriangle,
+                _treeIndexCount, MTL::IndexTypeUInt16, _treeMeshIB, 0,
+                _treeCount);
         }
 
         // Food
@@ -1288,9 +1552,11 @@ void Simulation::render(MTL::CommandBuffer* cmdBuf, MTL::Texture* target,
             compParams.ssaoEnabled = ssaoEnabled ? 1.0f : 0.0f;
 
             enc->setFragmentBytes(&compParams, sizeof(CompositeParams), 0);
+            enc->setFragmentBytes(&uniforms, sizeof(RenderUniforms), 1);
             enc->setFragmentTexture(_hdrTexture, 0);
             enc->setFragmentTexture(_bloomTexA, 1);
             enc->setFragmentTexture(ssaoEnabled ? _ssaoBlurTexture : _ssaoTexture, 2);
+            enc->setFragmentTexture(_sceneDepthTex, 3);
             enc->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
         }
 
